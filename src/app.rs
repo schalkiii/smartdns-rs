@@ -34,6 +34,21 @@ pub struct StatsSnapshot {
     pub timestamp: u64,
     pub total_queries: u64,
     pub cache_hits: u64,
+    /// 采样间隔内的综合平均查询耗时（毫秒）。
+    /// 用间隔值而非累计平均：累计平均随查询量增大趋平，无法呈现超时尖峰。
+    pub avg_query_time_ms: f64,
+    /// 采样间隔内的上游（缓存未命中）平均查询耗时（毫秒），反映上游质量。
+    pub cache_miss_avg_query_time_ms: f64,
+}
+
+/// 由相邻两次快照的累计计数/累计耗时算出间隔平均耗时（毫秒）。
+/// 累计值做差用 saturating_sub 防御计数回退；无查询样本时返回 0。
+fn compute_interval_avg_ms(cur_queries: u64, cur_ns: u64, prev_queries: u64, prev_ns: u64) -> f64 {
+    let queries = cur_queries.saturating_sub(prev_queries);
+    if queries == 0 {
+        return 0.0;
+    }
+    cur_ns.saturating_sub(prev_ns) as f64 / queries as f64 / 1_000_000.0
 }
 
 impl App {
@@ -64,6 +79,11 @@ impl App {
                     bg_total_query_time_ns: AtomicU64::new(0),
                     blocked_queries: Arc::new(AtomicU64::new(0)),
                     stats_history: Mutex::const_new(Vec::new()),
+                    // 上次快照的累计计数/耗时，用于对当前累计值做差得到间隔耗时。
+                    last_snapshot_total_queries: AtomicU64::new(0),
+                    last_snapshot_total_query_time_ns: AtomicU64::new(0),
+                    last_snapshot_miss_queries: AtomicU64::new(0),
+                    last_snapshot_miss_query_time_ns: AtomicU64::new(0),
                     dns_client: RwLock::new(None),
                     query_log: Arc::new(StdMutex::new(VecDeque::with_capacity(QUERY_LOG_MAX))),
                     guard: AppGuard,
@@ -187,14 +207,48 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        // 快照按秒去重：/api/stats 是 GET，多开面板、react-query 重试或探针都会
+        // 额外触发采样；同一秒只保留一个点，避免时间轴被压缩、间隔耗时被摊薄。
+        // 注意：即使跳过 push，下方累计基线仍必须 swap 更新，否则下一个点的
+        // 间隔做差会把跳转过的查询都算进去。
+        let skip_push = history.last().is_some_and(|last| last.timestamp == now);
+
         let total = self.total_queries();
-        history.push(StatsSnapshot {
-            timestamp: now,
-            total_queries: total,
-            cache_hits: query_hits,
-        });
-        if history.len() > 120 {
-            history.remove(0);
+        let total_time_ns = self.total_query_time_ns.load(Ordering::Relaxed);
+        let miss = self.cache_miss_queries();
+        let miss_time_ns = self.cache_miss_query_time_ns.load(Ordering::Relaxed);
+
+        // 用累计值做差得到本采样间隔的平均耗时：累计平均会随样本增多趋平，
+        // 趋势图上看不到超时尖峰，间隔值才能反映每个采样窗口的真实查询体验。
+        let prev_total = self
+            .last_snapshot_total_queries
+            .swap(total, Ordering::Relaxed);
+        let prev_total_time_ns = self
+            .last_snapshot_total_query_time_ns
+            .swap(total_time_ns, Ordering::Relaxed);
+        let prev_miss = self
+            .last_snapshot_miss_queries
+            .swap(miss, Ordering::Relaxed);
+        let prev_miss_time_ns = self
+            .last_snapshot_miss_query_time_ns
+            .swap(miss_time_ns, Ordering::Relaxed);
+
+        let avg_query_time_ms =
+            compute_interval_avg_ms(total, total_time_ns, prev_total, prev_total_time_ns);
+        let cache_miss_avg_query_time_ms =
+            compute_interval_avg_ms(miss, miss_time_ns, prev_miss, prev_miss_time_ns);
+
+        if !skip_push {
+            history.push(StatsSnapshot {
+                timestamp: now,
+                total_queries: total,
+                cache_hits: query_hits,
+                avg_query_time_ms,
+                cache_miss_avg_query_time_ms,
+            });
+            if history.len() > 120 {
+                history.remove(0);
+            }
         }
     }
 
@@ -331,6 +385,11 @@ pub struct AppState {
     /// Arc 包装以便共享给审计中间件。
     blocked_queries: Arc<AtomicU64>,
     stats_history: Mutex<Vec<StatsSnapshot>>,
+    // 上次快照时的累计计数/耗时基线，仅用于计算间隔耗时。
+    last_snapshot_total_queries: AtomicU64,
+    last_snapshot_total_query_time_ns: AtomicU64,
+    last_snapshot_miss_queries: AtomicU64,
+    last_snapshot_miss_query_time_ns: AtomicU64,
     /// 运行期上游客户端句柄（用于 WebUI 上游统计）。
     dns_client: RwLock<Option<Arc<DnsClient>>>,
     /// WebUI 查询日志环形缓冲（内存，非持久化）。
@@ -475,10 +534,17 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
                     });
                 }
 
-                if !batch.is_empty()
-                    && let Ok(permit) = foreground_concurrency.clone().try_acquire_owned()
-                {
+                if !batch.is_empty() {
+                    // permit 获取放在 spawned task 内：并发满时排队等待，而非丢弃整批请求。
+                    // 旧实现用 try_acquire_owned，Semaphore(64) 满时局部 batch 被 drop，
+                    // 其中 sender 随之释放导致客户端无应答，且这批请求已计入 active_queries
+                    // 却不会被 reap_tasks 归还，最终触顶 max-query-limit 使服务不可用。
+                    let permits = foreground_concurrency.clone();
                     inner_join_set.spawn(async move {
+                        let permit = permits
+                            .acquire_owned()
+                            .await
+                            .expect("foreground semaphore closed");
                         let count = batch.len();
                         while (batch.next().await).is_some() {}
                         drop(permit);
@@ -854,7 +920,65 @@ fn build_middleware(
 
 #[cfg(test)]
 mod tests {
-    use super::should_refuse_query;
+    use super::{StatsSnapshot, compute_interval_avg_ms, should_refuse_query};
+
+    /// 间隔耗时：用累计值做差，而非直接返回累计平均（后者趋平、看不到超时尖峰）。
+    #[test]
+    fn test_interval_avg_ms_uses_delta() {
+        // 第 1 个间隔：100 次查询共 200ms → 2ms
+        assert_eq!(compute_interval_avg_ms(100, 200_000_000, 0, 0), 2.0);
+        // 第 2 个间隔：累计 300 次 / 800ms，减去上次 100 次 / 200ms → 200 次 / 600ms = 3ms
+        assert_eq!(
+            compute_interval_avg_ms(300, 800_000_000, 100, 200_000_000),
+            3.0
+        );
+    }
+
+    /// 无新查询样本时间隔耗时为 0（趋势图上的 0 点表示"窗口内无样本"）。
+    #[test]
+    fn test_interval_avg_ms_no_samples() {
+        assert_eq!(
+            compute_interval_avg_ms(100, 200_000_000, 100, 200_000_000),
+            0.0
+        );
+    }
+
+    /// 计数回退（reload 等）时 saturating_sub 保证不产生负耗时。
+    #[test]
+    fn test_interval_avg_ms_counter_rollback() {
+        assert_eq!(
+            compute_interval_avg_ms(50, 100_000_000, 100, 300_000_000),
+            0.0
+        );
+    }
+
+    /// 快照环形上限 120 点：push 第 121 个时丢弃最早的点。
+    #[test]
+    fn test_stats_snapshot_history_cap() {
+        let mut history: Vec<StatsSnapshot> = (0..120)
+            .map(|i| StatsSnapshot {
+                timestamp: i,
+                total_queries: i,
+                cache_hits: 0,
+                avg_query_time_ms: 0.0,
+                cache_miss_avg_query_time_ms: 0.0,
+            })
+            .collect();
+        assert_eq!(history.len(), 120);
+        history.push(StatsSnapshot {
+            timestamp: 120,
+            total_queries: 120,
+            cache_hits: 0,
+            avg_query_time_ms: 0.0,
+            cache_miss_avg_query_time_ms: 0.0,
+        });
+        if history.len() > 120 {
+            history.remove(0);
+        }
+        assert_eq!(history.len(), 120);
+        assert_eq!(history.first().unwrap().timestamp, 1);
+        assert_eq!(history.last().unwrap().timestamp, 120);
+    }
 
     /// `max-query-limit` 语义（对齐 C `dns_server.c:483`）：0 不限、等于上限放行、严格超过才拒绝、
     /// 后台预取豁免。

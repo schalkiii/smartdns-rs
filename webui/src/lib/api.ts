@@ -61,6 +61,10 @@ export interface StatsSnapshot {
   timestamp: number;
   total_queries: number;
   cache_hits: number;
+  /** 采样间隔内的综合平均查询耗时（毫秒） */
+  avg_query_time_ms: number;
+  /** 采样间隔内的上游（缓存未命中）平均查询耗时（毫秒） */
+  cache_miss_avg_query_time_ms: number;
 }
 
 export interface StatsResponse {
@@ -154,6 +158,8 @@ export interface QueryLogEntry {
   result: string;
   speed_ms?: number | null;
   source: string;
+  /** address 拦截规则（含 adblock 订阅）命中标记 */
+  blocked: boolean;
 }
 
 export interface QueryLogResponse {

@@ -178,13 +178,13 @@ impl DnsAuditMiddleware {
 
         let (audit_tx, mut audit_rx) = mpsc::channel::<DnsAuditRecord>(100);
 
-        // 是否存在审计消费者：
-        // - 文件审计（console 输出内嵌在文件消费任务中，依赖文件启用）
-        // - syslog（仅 unix 有消费者；非 unix 上接收端被 drop）
+        // 是否存在审计消费者：文件、syslog、console 三者任一启用即产生消费者。
+        // console 此前仅内嵌在文件消费任务中，单独开启 audit-console 时无任何
+        // 消费者接收通道，导致控制台审计完全不输出。
         #[cfg(unix)]
-        let audit_output_enabled = audit_file.is_some() || audit_syslog;
+        let audit_output_enabled = audit_file.is_some() || audit_syslog || audit_console;
         #[cfg(not(unix))]
-        let audit_output_enabled = audit_file.is_some();
+        let audit_output_enabled = audit_file.is_some() || audit_console;
 
         if let Some(audit_file) = audit_file {
             tokio::spawn(async move {
@@ -231,8 +231,16 @@ impl DnsAuditMiddleware {
                 warn!("audit-syslog is only supported on unix");
                 drop(audit_rx);
             }
+        } else if audit_console {
+            // 仅开启 console 审计（无 file/syslog）：独立消费通道并逐条打印。
+            // 此前该场景接收端被直接 drop，控制台审计完全不输出。
+            tokio::spawn(async move {
+                while let Some(audit) = audit_rx.recv().await {
+                    println!("{}", audit.to_string_without_date());
+                }
+            });
         } else {
-            // 无磁盘审计：丢弃文件写入通道，避免通道无限堆积。
+            // 无任何审计消费者：丢弃通道，避免无限堆积。
             drop(audit_rx);
         }
 

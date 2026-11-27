@@ -648,6 +648,7 @@ mod tests {
     /// - None（字段未传）→ 保留原值
     /// - Some(None)（显式传 null）→ 清除
     /// - Some(Some(n)) → 设为新值
+    ///
     /// 通过 serde_json 直接驱动反序列化，锁定 wire 协议语义。
     #[test]
     fn test_update_interval_double_option_semantics() {
@@ -666,9 +667,9 @@ mod tests {
         // 组合：interval 未传时 unwrap_or 保留原值
         let old_interval = Some(86400usize);
         assert_eq!(input.interval.unwrap_or(old_interval), Some(86400));
-        // 显式清除
+        // 显式清除：Some(None) 本身即为「无值」，无需 unwrap_or
         let cleared: Option<Option<usize>> = Some(None);
-        assert_eq!(cleared.unwrap_or(old_interval), None);
+        assert_eq!(cleared, Some(None));
     }
 
     /// update 后写回的配置行 round-trip：interval 清除场景。

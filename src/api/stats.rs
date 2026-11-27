@@ -38,17 +38,16 @@ struct DnsStats {
 #[get("/stats", tag = "Stats")]
 async fn stats(State(state): State<Arc<ServeState>>) -> Json<DnsStats> {
     let app = &state.app;
-    // 注：cache_hits / cache_query_hits 均改用 O(1) 的全局命中计数 query_hits，
-    // 不再在每次 /stats 轮询时全量克隆整个缓存（cache-size=65536 下会克隆数万条记录）。
-    // cache_hits 此前为各条目命中计数之和（跨重启累加、与 total_queries 不可比），
-    // 现与 cache_query_hits 统一为"自启动以来的缓存命中总数"，语义一致且零开销。
-    let (cache_size, cache_hits, cache_query_hits) = if let Some(c) = app.cache().await {
-        let size = c.entry_count().await;
-        let query_hits = c.query_hits();
-        (size, query_hits, query_hits)
+    // 命中口径统一：对外一律用 App.cache_hit_queries()（前台、自启动累加、reload 不清零），
+    // 与分母 total_queries 同口径。此前用缓存层 query_hits，reload 后缓存重建会归零，
+    // 导致命中率骤降且趋势图出现假象。缓存层 query_hits 仍保留供内部统计，但不对外暴露。
+    let cache_size = if let Some(c) = app.cache().await {
+        c.entry_count().await
     } else {
-        (0, 0, 0)
+        0
     };
+    let cache_hits = app.cache_hit_queries();
+    let cache_query_hits = cache_hits;
 
     let total_queries = app.total_queries();
     let bg_total_queries = app.bg_total_queries();
@@ -64,7 +63,7 @@ async fn stats(State(state): State<Arc<ServeState>>) -> Json<DnsStats> {
     let cache_miss_queries = app.cache_miss_queries();
     let bg_avg_query_time_ms = app.bg_avg_query_time_ms();
 
-    app.add_stats_snapshot(cache_query_hits).await;
+    app.add_stats_snapshot(cache_hits).await;
     let history = app.stats_history().await;
 
     Json(DnsStats {

@@ -254,32 +254,38 @@ function OverviewTab() {
   const bgAvgTimeValue =
     stats != null ? `${stats.bg_avg_query_time_ms.toFixed(1)} ms` : "—";
 
+  // 快照点缺失时的兜底：耗时用瞬时累计均值，保证曲线首帧也有数值。
+  const historyPoints = stats?.history?.length
+    ? stats.history
+    : [
+        {
+          timestamp: 0,
+          total_queries: stats?.total_queries ?? 0,
+          cache_hits: stats?.cache_hits ?? 0,
+          avg_query_time_ms: stats?.avg_query_time_ms ?? 0,
+          cache_miss_avg_query_time_ms: stats?.cache_miss_avg_query_time_ms ?? 0,
+        },
+      ];
+
   const chartSeries = [
     {
       name: "总查询数",
-      data: (stats?.history?.length
-        ? stats.history
-        : [
-            {
-              timestamp: 0,
-              total_queries: stats?.total_queries ?? 0,
-              cache_hits: stats?.cache_hits ?? 0,
-            },
-          ]
-      ).map((p) => ({ x: p.timestamp * 1000, y: p.total_queries })),
+      data: historyPoints.map((p) => ({ x: p.timestamp * 1000, y: p.total_queries })),
     },
     {
       name: "缓存命中",
-      data: (stats?.history?.length
-        ? stats.history
-        : [
-            {
-              timestamp: 0,
-              total_queries: stats?.total_queries ?? 0,
-              cache_hits: stats?.cache_hits ?? 0,
-            },
-          ]
-      ).map((p) => ({ x: p.timestamp * 1000, y: p.cache_hits })),
+      data: historyPoints.map((p) => ({ x: p.timestamp * 1000, y: p.cache_hits })),
+    },
+    {
+      name: "平均耗时 (ms)",
+      data: historyPoints.map((p) => ({ x: p.timestamp * 1000, y: p.avg_query_time_ms })),
+    },
+    {
+      name: "上游耗时 (ms)",
+      data: historyPoints.map((p) => ({
+        x: p.timestamp * 1000,
+        y: p.cache_miss_avg_query_time_ms,
+      })),
     },
   ];
 
@@ -291,9 +297,11 @@ function OverviewTab() {
       fontFamily: '"Inter", "Roboto", "Helvetica", "Arial", sans-serif',
     },
     theme: { mode: "dark" },
+    // 耗时曲线用虚线与计数曲线区分，避免 area 填充在双轴下互相干扰。
     stroke: {
       curve: "smooth",
       width: 2,
+      dashArray: [0, 0, 4, 4],
     },
     fill: {
       type: "gradient",
@@ -303,7 +311,7 @@ function OverviewTab() {
         opacityTo: 0.05,
       },
     },
-    colors: ["#42a5f5", "#66bb6a"],
+    colors: ["#42a5f5", "#66bb6a", "#ffa726", "#ef5350"],
     xaxis: {
       type: "datetime",
       labels: {
@@ -311,9 +319,23 @@ function OverviewTab() {
         datetimeUTC: false,
       },
     },
-    yaxis: {
-      labels: { style: { colors: "#9ca3af" } },
-    },
+    // 计数（左轴）与耗时（右轴）量级差异巨大，按 seriesName 分组绑定。
+    yaxis: [
+      {
+        seriesName: ["总查询数", "缓存命中"],
+        labels: { style: { colors: "#9ca3af" } },
+        title: { text: "查询数", style: { color: "#9ca3af" } },
+      },
+      {
+        seriesName: ["平均耗时 (ms)", "上游耗时 (ms)"],
+        opposite: true,
+        labels: {
+          style: { colors: "#9ca3af" },
+          formatter: (v: number) => (v != null ? v.toFixed(1) : "0.0"),
+        },
+        title: { text: "耗时 (ms)", style: { color: "#9ca3af" } },
+      },
+    ],
     grid: {
       borderColor: "#1f2937",
       strokeDashArray: 4,
@@ -1676,10 +1698,26 @@ function QueryLogTab() {
                     </TableCell>
                     <TableCell>
                       <Chip
-                        label={e.result === "success" ? "成功" : "失败"}
+                        label={
+                          e.blocked
+                            ? "已拦截"
+                            : e.result === "success"
+                              ? "成功"
+                              : "失败"
+                        }
                         size="small"
-                        color={e.result === "success" ? "success" : "error"}
-                        variant={e.result === "success" ? "filled" : "outlined"}
+                        color={
+                          e.blocked
+                            ? "warning"
+                            : e.result === "success"
+                              ? "success"
+                              : "error"
+                        }
+                        variant={
+                          e.blocked || e.result !== "success"
+                            ? "filled"
+                            : "outlined"
+                        }
                       />
                     </TableCell>
                   </TableRow>
