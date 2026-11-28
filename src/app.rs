@@ -34,11 +34,21 @@ pub struct StatsSnapshot {
     pub timestamp: u64,
     pub total_queries: u64,
     pub cache_hits: u64,
+    /// 采样间隔内的前台查询量；首个点无上一个采样基线，记为 0。
+    pub interval_queries: u64,
     /// 采样间隔内的综合平均查询耗时（毫秒）。
     /// 用间隔值而非累计平均：累计平均随查询量增大趋平，无法呈现超时尖峰。
     pub avg_query_time_ms: f64,
     /// 采样间隔内的上游（缓存未命中）平均查询耗时（毫秒），反映上游质量。
     pub cache_miss_avg_query_time_ms: f64,
+}
+
+fn compute_interval_queries(cur_queries: u64, prev_queries: u64, has_previous: bool) -> u64 {
+    if !has_previous {
+        0
+    } else {
+        cur_queries.saturating_sub(prev_queries)
+    }
 }
 
 /// 由相邻两次快照的累计计数/累计耗时算出间隔平均耗时（毫秒）。
@@ -233,6 +243,7 @@ impl App {
             .last_snapshot_miss_query_time_ns
             .swap(miss_time_ns, Ordering::Relaxed);
 
+        let interval_queries = compute_interval_queries(total, prev_total, !history.is_empty());
         let avg_query_time_ms =
             compute_interval_avg_ms(total, total_time_ns, prev_total, prev_total_time_ns);
         let cache_miss_avg_query_time_ms =
@@ -243,6 +254,7 @@ impl App {
                 timestamp: now,
                 total_queries: total,
                 cache_hits: query_hits,
+                interval_queries,
                 avg_query_time_ms,
                 cache_miss_avg_query_time_ms,
             });
@@ -920,7 +932,19 @@ fn build_middleware(
 
 #[cfg(test)]
 mod tests {
-    use super::{StatsSnapshot, compute_interval_avg_ms, should_refuse_query};
+    use super::{
+        StatsSnapshot, compute_interval_avg_ms, compute_interval_queries, should_refuse_query,
+    };
+
+    /// 区间查询量：首个点无基线记 0；之后用累计值做差，计数回退也返回 0。
+    #[test]
+    fn test_interval_queries_uses_delta() {
+        assert_eq!(compute_interval_queries(100, 0, false), 0);
+        assert_eq!(compute_interval_queries(100, 0, true), 100);
+        assert_eq!(compute_interval_queries(300, 100, true), 200);
+        assert_eq!(compute_interval_queries(100, 100, true), 0);
+        assert_eq!(compute_interval_queries(50, 100, true), 0);
+    }
 
     /// 间隔耗时：用累计值做差，而非直接返回累计平均（后者趋平、看不到超时尖峰）。
     #[test]
@@ -960,6 +984,7 @@ mod tests {
                 timestamp: i,
                 total_queries: i,
                 cache_hits: 0,
+                interval_queries: 0,
                 avg_query_time_ms: 0.0,
                 cache_miss_avg_query_time_ms: 0.0,
             })
@@ -969,6 +994,7 @@ mod tests {
             timestamp: 120,
             total_queries: 120,
             cache_hits: 0,
+            interval_queries: 0,
             avg_query_time_ms: 0.0,
             cache_miss_avg_query_time_ms: 0.0,
         });

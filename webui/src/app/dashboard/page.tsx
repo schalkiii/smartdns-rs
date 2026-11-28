@@ -77,6 +77,7 @@ import {
   useClients,
 } from "@/lib/api";
 import { formatUptime, formatTimestamp } from "@/lib/utils";
+import { formatAxisTick, formatChartValue } from "@/lib/format";
 import { ApexOptions } from "apexcharts";
 
 const Chart = dynamic(() => import("react-apexcharts"), { ssr: false });
@@ -249,8 +250,13 @@ function OverviewTab() {
     stats != null ? `${stats.avg_query_time_ms.toFixed(1)} ms` : "—";
   const cacheHitAvgTimeValue =
     stats != null ? `${stats.cache_hit_avg_query_time_ms.toFixed(1)} ms` : "—";
+  // 上游耗时用最新采样间隔的均值，而非自启动累计平均：累计平均会被历史上
+  // 少数 3~7s 超时钉在高位（实测 1286ms），无法反映当前上游真实状态。
+  const latestSnapshot = stats?.history?.[stats.history.length - 1];
   const cacheMissAvgTimeValue =
-    stats != null ? `${stats.cache_miss_avg_query_time_ms.toFixed(1)} ms` : "—";
+    latestSnapshot != null
+      ? `${latestSnapshot.cache_miss_avg_query_time_ms.toFixed(1)} ms`
+      : "—";
   const bgAvgTimeValue =
     stats != null ? `${stats.bg_avg_query_time_ms.toFixed(1)} ms` : "—";
 
@@ -262,6 +268,7 @@ function OverviewTab() {
           timestamp: 0,
           total_queries: stats?.total_queries ?? 0,
           cache_hits: stats?.cache_hits ?? 0,
+          interval_queries: 0,
           avg_query_time_ms: stats?.avg_query_time_ms ?? 0,
           cache_miss_avg_query_time_ms: stats?.cache_miss_avg_query_time_ms ?? 0,
         },
@@ -275,6 +282,10 @@ function OverviewTab() {
     {
       name: "缓存命中",
       data: historyPoints.map((p) => ({ x: p.timestamp * 1000, y: p.cache_hits })),
+    },
+    {
+      name: "区间查询量（独立刻度）",
+      data: historyPoints.map((p) => ({ x: p.timestamp * 1000, y: p.interval_queries })),
     },
     {
       name: "平均耗时 (ms)",
@@ -301,7 +312,7 @@ function OverviewTab() {
     stroke: {
       curve: "smooth",
       width: 2,
-      dashArray: [0, 0, 4, 4],
+      dashArray: [0, 0, 0, 4, 4],
     },
     fill: {
       type: "gradient",
@@ -311,7 +322,7 @@ function OverviewTab() {
         opacityTo: 0.05,
       },
     },
-    colors: ["#42a5f5", "#66bb6a", "#ffa726", "#ef5350"],
+    colors: ["#42a5f5", "#66bb6a", "#ab47bc", "#ffa726", "#ef5350"],
     xaxis: {
       type: "datetime",
       labels: {
@@ -319,11 +330,15 @@ function OverviewTab() {
         datetimeUTC: false,
       },
     },
-    // 计数（左轴）与耗时（右轴）量级差异巨大，按 seriesName 分组绑定。
+    // 累计计数（左轴）与耗时（右轴）量级差异巨大；区间查询量单独缩放，
+    // 避免几十次/周期的增量被两万次累计值压成平线。隐藏第三根轴的标签以减少干扰。
     yaxis: [
       {
         seriesName: ["总查询数", "缓存命中"],
-        labels: { style: { colors: "#9ca3af" } },
+        labels: {
+          style: { colors: "#9ca3af" },
+          formatter: formatAxisTick,
+        },
         title: { text: "查询数", style: { color: "#9ca3af" } },
       },
       {
@@ -331,9 +346,15 @@ function OverviewTab() {
         opposite: true,
         labels: {
           style: { colors: "#9ca3af" },
-          formatter: (v: number) => (v != null ? v.toFixed(1) : "0.0"),
+          formatter: formatAxisTick,
         },
         title: { text: "耗时 (ms)", style: { color: "#9ca3af" } },
+      },
+      {
+        seriesName: ["区间查询量（独立刻度）"],
+        show: false,
+        min: 0,
+        labels: { formatter: formatAxisTick },
       },
     ],
     grid: {
@@ -347,6 +368,11 @@ function OverviewTab() {
       theme: "dark",
       x: {
         format: "HH:mm:ss",
+      },
+      // 计数按整数显示、耗时保留 1 位小数，避免原始浮点值拖出一长串 0。
+      y: {
+        formatter: (value: number, opts) =>
+          formatChartValue(value, opts?.seriesName ?? ""),
       },
     },
     dataLabels: {
@@ -429,7 +455,7 @@ function OverviewTab() {
             <MetricCard
               title="上游查询耗时"
               value={cacheMissAvgTimeValue}
-              subtitle={`${stats!.cache_miss_queries.toLocaleString()} 次未命中`}
+              subtitle={`最新采样间隔均值 · 累计 ${stats!.cache_miss_avg_query_time_ms.toFixed(0)} ms / ${stats!.cache_miss_queries.toLocaleString()} 次未命中`}
               icon={<DnsIcon />}
               color="#ef5350"
             />
@@ -511,8 +537,11 @@ function OverviewTab() {
 
       <Card sx={{ mb: 4 }}>
         <CardContent>
-          <Typography variant="h6" sx={{ mb: 2, fontWeight: 600 }}>
+          <Typography variant="h6" sx={{ mb: 0.5, fontWeight: 600 }}>
             查询趋势
+          </Typography>
+          <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 2 }}>
+            页面打开时每 10 秒采样，最多保留 120 点（约 20 分钟）
           </Typography>
           <Box sx={{ height: 300 }}>
             <Chart
