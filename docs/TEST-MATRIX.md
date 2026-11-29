@@ -1,7 +1,8 @@
 # 测试覆盖率矩阵 — 2026-10-26
 
-生成方式（可复现）：遍历 `src/**/*.rs`，统计 `#[test]` / `#[tokio::test]` 数量与行数（见文末命令）。
-当前基线：`src` 167 文件 / 33 754 行 / **370 个单元测试（正则计数，含 feature 门控模块）**；`tests/` 3 文件 18 个集成用例；
+生成方式（可复现）：遍历 `src/**/*.rs`，统计 `#[test]`/`#[tokio::test]` 数量与行数（见文末命令）。
+当前基线：`src` 167 文件 / 33 754 行 / **370 个单元测试（正则计数，含 feature 门控模块）**；`tests/` 3 文件
+  18 个集成用例；
 `cargo test --features=disable_icmp_ping` = **355 + 10 + 7** 全绿。
 
 ## 1. 按目录汇总
@@ -52,15 +53,19 @@
    ① 夹具用相对名（`target.example.com`）建键，而规则改写后的查询名是 FQDN（带根点），hickory 的
    `Query` 相等比较区分两者；② 当时的测试链序写成 address 在外、cname 在内，与生产
    （`app.rs`：cname 先注册、addr 后注册）相反。修法：用例里给 mock 记录写全限定名，并按生产顺序组装。
-2. **`ServeState` 构造成本**3. **zone 身份查询**：`DnsMockMiddleware::mock(DnsZoneMiddleware::new())` 查 TXT `server-name`
+
+2. **`ServeState` 构造成本**3. **zone
+  身份查询**：`DnsMockMiddleware::mock(DnsZoneMiddleware::new())`查 TXT`server-name`
    （带/不带尾点都试过）返回 `NoRecordsFound`；身份 provider 的匹配分支（`identity.rs:104`）
    没有被触发，怀疑与 `search()` 构造的 ctx/查询名规范化有关，需要在 provider 入口加日志再定位。
-4. **`ServeState` 构造成本**：`src/api` 的路由测试需要一个可用的 `DnsClientHandle`；
+
+3. **`ServeState` 构造成本**：`src/api`的路由测试需要一个可用的`DnsClientHandle`；
    建议先做「把 handler 依赖收窄成 trait」的小重构，再补测试。
 
 ## 5. 复现命令
 
 ```bash
+
 # 逐目录统计（Git Bash / WSL）
 python - <<'PY'
 import os, re, collections

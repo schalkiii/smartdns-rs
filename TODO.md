@@ -1,34 +1,38 @@
 # TO-DO LIST
 
-The functions that have been completed are not guaranteed to be completely problem-free, as they have not been rigorously tested.
-
+The functions that have been completed are not guaranteed to be completely
+  problem-free, as they have not been rigorously tested.
 
 ## Service Manager
-
 
 - `MacOS`
   - [x] `launchctl`
   - [x] `homebrew`（via `--features homebrew`）
 - Windows
-  - [x] Sc - [https://learn.microsoft.com/en-us/sc](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/cc754599(v=ws.11))
+  - [x] Sc -
+  [<https://learn.microsoft.com/en-us/sc](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/cc754599(v=ws.11>))
+
 - Linux
-  - [x] `Systemd` - [https://en.wikipedia.org/wiki/Systemd](https://en.wikipedia.org/wiki/Systemd)
-  - [ ] `OpenRc` - [https://en.wikipedia.org/wiki/OpenRC](https://en.wikipedia.org/wiki/OpenRC)
-  - [ ] `Procd`(`OpenWrt`) - [https://openwrt.org/docs/techref/procd](https://openwrt.org/docs/techref/procd)
+  - [x] `Systemd` -
+  [<https://en.wikipedia.org/wiki/Systemd](https://en.wikipedia.org/wiki/Systemd>)
 
+  - [ ] `OpenRc` -
+  [<https://en.wikipedia.org/wiki/OpenRC](https://en.wikipedia.org/wiki/OpenRC>)
 
+  - [ ] `Procd`(`OpenWrt`) -
+  [<https://openwrt.org/docs/techref/procd](https://openwrt.org/docs/techref/procd>)
 
 ## Configurations
 
-- [x] `server-name` 
+- [x] `server-name`
 
   DNS server name，lookup by `dig whoami ptr`
 
-- [x] `num-worker ` （Draft）
+- [x] `num-worker`（Draft）
 
    The number of worker threads
 
-- [x] `bind` 
+- [x] `bind`
 
   UDP mode DNS listening port number
 
@@ -299,18 +303,22 @@ The functions that have been completed are not guaranteed to be completely probl
 
 ### C 版指令对齐（v0.13.5 补齐）
 
-对照 `pymumu/smartdns` 做指令普查后补齐；逐项实现与测试见 `docs/port-gap-analysis.md`，
+对照 `pymumu/smartdns`做指令普查后补齐；逐项实现与测试见`docs/port-gap-analysis.md`，
 写法与取值建议见同文件 §22。
 
 - [x] `txt-record`
-- [x] `max-query-limit` / `socket-buff-size`
+- [x] `max-query-limit`/`socket-buff-size`
 - [x] `cache-mem-size`
-- [x] `force-no-CNAME` / `local-ptr-enable` / `local-domain`
-- [x] `odhcpd-lease-file` / `data-dir`
-- [x] `log-color` / `log-syslog` / `audit-SOA` / `audit-console` / `audit-syslog`
-- [x] `ip-rules` / `acl-enable` / `group-match`
-- [x] `server-http3` / `bind-cert-generate` / `bind-cert-san` / `bind-cert-validity-days` / `bind-cert-root-key-file`
-- [x] `debug-save-fail-packet` / `debug-save-fail-packet-dir`
+- [x] `force-no-CNAME`/`local-ptr-enable`/`local-domain`
+- [x] `odhcpd-lease-file`/`data-dir`
+- [x] `log-color`/`log-syslog`/`audit-SOA`/`audit-console` /
+  `audit-syslog`
+
+- [x] `ip-rules`/`acl-enable`/`group-match`
+- [x] `server-http3`/`bind-cert-generate`/`bind-cert-san` /
+  `bind-cert-validity-days`/`bind-cert-root-key-file`
+
+- [x] `debug-save-fail-packet`/`debug-save-fail-packet-dir`
 - [ ] `bind-cert-key-pass`
 
   仅解析、加载私钥时并不使用它解密；加密私钥请先解密成明文 PEM 再配 `bind-cert-key`。

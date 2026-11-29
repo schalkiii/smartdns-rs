@@ -15,7 +15,8 @@ xerj search --url http://127.0.0.1:9300 --prefix smartdns-c "<问题>"
 ## 1. 配置指令覆盖
 
 C 版配置表（`src/dns_conf/dns_conf.c` 的 `CONF_*` 宏）共 114 个指令；Rust 解析器
-（`src/config/parser/`）支持 127 个键。逐项比对后，**C 有而 Rust 无的共 37 个（已补齐 31 个；group-end 为提取误报，实际已支持；其余 5 项为不移植）**：
+（`src/config/parser/`）支持 127 个键。逐项比对后，**C 有而 Rust 无的共 37 个（已补齐 31 个；group-end
+  为提取误报，实际已支持；其余 5 项为不移植）**：
 
 | 分类 | 指令 | 影响 | 状态 |
 | :--- | :--- | :--- | :--- |
@@ -48,7 +49,9 @@ C 版配置表（`src/dns_conf/dns_conf.c` 的 `CONF_*` 宏）共 114 个指令�
 - 同一域名的多行累积为同一个 TXT RRset（C 版 `_conf_domain_rule_txt_record` 追加链表）。
 - 落点：`src/config/parser/txt.rs`、`DomainRule.txt`、`RuleGroup.txt_records`、
   `DomainRuleMap::create`、`ZoneProvider` 的 `RecordType::TXT` 分支。
-- 测试：`config::parser::txt::tests::test_parse`、`dns_conf::tests::test_txt_record_accumulates_per_domain`。
+
+-
+  测试：`config::parser::txt::tests::test_parse`、`dns_conf::tests::test_txt_record_accumulates_per_domain`。
 
 ## 3. 已核对的一致性项（未发现偏差）
 
@@ -91,8 +94,10 @@ C 版配置表（`src/dns_conf/dns_conf.c` 的 `CONF_*` 宏）共 114 个指令�
 - `nftset-timeout`：开启后 nftset 元素超时取答案 TTL * 3（C `context.c:672`），
   `nftset::add` 的 timeout 参数不再恒为 0；`nftset-debug` 打开逐条添加日志。
   顺带把 v4/v6 两段重复的下发循环收敛成 `add_addrs`。
+
 - `socket-buff-size`：监听 socket 在 bind 前设置 SO_RCVBUF/SO_SNDBUF，
   `serve()` 把配置透传给 UDP/TCP/DoT/DoH/DoH3/DoQ 全部监听器。
+
 - 测试：`dns_conf::tests::test_parity_directives` 覆盖两个指令的解析。
 
 ## 9. 第五批实现：server-http3、data-dir、日志颜色与审计开关
@@ -109,7 +114,9 @@ C 版配置表（`src/dns_conf/dns_conf.c` 的 `CONF_*` 宏）共 114 个指令�
 
 - `local-domain`：配置的后缀走 mDNS 服务组；hosts 查询在该后缀下剥离后缀查基数名，并把命中
   记录名改写为查询名（等价于 C 版给 hosts 条目展开后缀）。
-- 测试稳定性：`dns_client::tests::test_with_default` 与 `dns_mw_ns::tests::test_edns_client_subnet`
+
+- 测试稳定性：`dns_client::tests::test_with_default` 与
+  `dns_mw_ns::tests::test_edns_client_subnet`
   依赖真实外网，并行负载下会超时（此前 CI 偶发红的原因之一），已标记 `#[ignore = "requires Internet access"]`，
   需要时用 `cargo test -- --ignored` 单独跑。
 
@@ -117,8 +124,10 @@ C 版配置表（`src/dns_conf/dns_conf.c` 的 `CONF_*` 宏）共 114 个指令�
 
 - 租约存储在 dnsmasq 之外可再挂一个 odhcpd DHCPv6 租约文件，两者合并到同一份映射；
   任一文件 mtime 变化都会触发重载。
+
 - 解析对齐 C 版：`# <iface> <duid> <iaid> <hostname> ... <addr/prefix>`，主机名取偏移后第 4 列，
   地址取最后一列并去掉 `/prefix`；注释行、字段不足、占位主机名 `*` 跳过。
+
 - 配合 `local-domain`，`<host>.<local-domain>` 与裸主机名都能解析（对齐 C 版
   `test-local-domain.cc` 的 odhcpd 用例）。
 测试：`test_parse_odhcpd_line`、`test_odhcpd_store_lookup`、`test_odhcpd_lease_with_local_domain`。
@@ -127,6 +136,7 @@ C 版配置表（`src/dns_conf/dns_conf.c` 的 `CONF_*` 宏）共 114 个指令�
 
 - `DnsCache` 维护估算占用（结构体 + 名称长度 + 每条记录 128B 常量）；
   `cache-mem-size` 超限后按分片轮转淘汰 LRU，直到回到预算内；0 表示不限制（C 版默认）。
+
 - 覆盖三个插入路径（正向、否定、持久化加载）与 `clear()` 的重置。
 - 对外新增 `DnsCache::used_bytes()` 便于观测。
 测试：`dns_mw_cache::tests::test_cache_mem_size_evicts_entries`。
@@ -135,13 +145,15 @@ C 版配置表（`src/dns_conf/dns_conf.c` 的 `CONF_*` 宏）共 114 个指令�
 
 - 新增最外层 `DnsFailPacketMiddleware`：链路返回 Err 且开关打开时，把请求报文写成
   `<dir>/client-<qname>-<unix>.pkt`；默认目录 `/tmp/smartdns`（对齐 C 版）。
+
 - 写盘走 `spawn_blocking`，不拖慢失败响应；序列化或写盘失败只记 warn。
 测试：`dns_mw_debug::tests::test_write_fail_packet`、`test_parity_directives`。
 
 ## 14. 第十批实现：group-match
 
 C 版中 `group-match` 只是语法糖：`-d` 等价 `nameserver /domain/group`，`-c` 等价
-`client-rules <cidr> -group <group>`。Rust 侧解析后直接翻译为 `ForwardRule` 与 `ClientRule`，
+`client-rules <cidr> -group <group>`。Rust 侧解析后直接翻译为 `ForwardRule` 与
+  `ClientRule`，
 不引入新的运行时逻辑。支持 `-g/--group`、`-d/--domain`、`-c/--client-ip` 短长两种写法。
 测试：`config::parser::group_match::tests::test_parse`、`dns_conf::tests::test_group_match_sugar`。
 
@@ -151,7 +163,9 @@ C 版中 `group-match` 只是语法糖：`-d` 等价 `nameserver /domain/group`�
 
 不移植（`not-applicable`）：
 
-- `no-daemon` / `no-pidfile` / `restart-on-crash`：本实现从不 daemonize，进程管理与重启交给 systemd / Windows 服务。
+- `no-daemon` / `no-pidfile` / `restart-on-crash`：本实现从不 daemonize，进程管理与重启交给
+  systemd / Windows 服务。
+
 - `plugin`：C 版插件 ABI（`.so` 回调）不可移植到 Rust。
 - `ddns-domain`：独立 DDNS 功能，超出 DNS 解析器移植范围。
 
@@ -159,14 +173,17 @@ C 版中 `group-match` 只是语法糖：`-d` 等价 `nameserver /domain/group`�
 
 - `nftset-no-speed <set 规格>`：在 nftset 中间件完成正常下发后，对本次应答的每个 IP 做一次
   可达性探测（ICMP，2s 超时），不可达者写入配置的 set。仅在配置该指令时执行探测。
+
 - 与 C 版的差异：C 复用测速阶段的逐 IP 结果；Rust 现有 `ping_fastest` 只返回最快 IP，
   不保留失败列表，因此这里单独探测（只在启用该指令时有开销），行为一致。
-测试：`test_parse_nftset_no_speed_list`、`test_parity_directives`；Linux 门控代码已做去门控类型检查。
+测试：`test_parse_nftset_no_speed_list`、`test_parity_directives`；Linux
+  门控代码已做去门控类型检查。
 
 ## 17. 第十二批实现：bind-cert-generate 家族
 
 - `bind-cert-generate yes`：未配置证书的 TLS/DoH/DoQ/DoH3 监听在启动时生成（或复用）
   自签证书，落在 `data-dir`（未配置时临时目录），文件名固定。
+
 - `bind-cert-san`：逗号分隔的额外 SAN，自动附带 `localhost` / `127.0.0.1` / `::1`。
 - `bind-cert-validity-days`：生成证书的有效期（`not_before=now`）。
 - `bind-cert-root-key-file`：用该 PEM 密钥作为 CA 签发；未配置则自签。
@@ -177,14 +194,18 @@ C 版中 `group-match` 只是语法糖：`-d` 等价 `nameserver /domain/group`�
 
 - `log-syslog yes`：在 unix 上把 tracing 输出额外转发到 syslog（LOG_DAEMON）；
   非 unix 平台启动时会打印一条 warn 说明不支持。
+
 - `audit-syslog yes`：审计记录改发 syslog（需同时开启 `audit-enable`）。
 - 依赖 `syslog = "7"` 仅在 `cfg(unix)` 下拉取；API 已对照源码核对。
 测试：`test_parity_directives`；cargo test 338+10+7 全绿，clippy 零告警。
 
 ## 19. 第十四批实现：ip-rules
 
-- 语法：`ip-rules <cidr> [-blacklist-ip|-whitelist-ip|-bogus-nxdomain|-ignore-ip]`，可组合多个 flag。
-- 运行时：`dns_mw_ns` 按 `req.src().ip()` 用 `RuntimeConfig::ip_rule_sets_for` 把命中规则的网段
+- 语法：`ip-rules <cidr>
+  [-blacklist-ip|-whitelist-ip|-bogus-nxdomain|-ignore-ip]`，可组合多个 flag。
+
+- 运行时：`dns_mw_ns` 按 `req.src().ip()` 用 `RuntimeConfig::ip_rule_sets_for`
+  把命中规则的网段
   合并进本次请求的 ignore/blacklist/whitelist 集合（无匹配时零拷贝复用全局 `Arc`）；
   `dns_mw_bogus` 用 `ip_rule_bogus_set_for` 处理客户端级 `-bogus-nxdomain`。
 测试：`config::parser::ip_rule::tests::test_parse`、`dns_conf::tests::test_ip_rules_per_client`。
@@ -193,6 +214,7 @@ C 版中 `group-match` 只是语法糖：`-d` 等价 `nameserver /domain/group`�
 
 - `ipset /domain/<set>`：域级规则，可多条累积；应答中的 A/AAAA 通过 `ipset add <set> <ip> -exist`
   下发（Linux；非 Linux 为空操作）。
+
 - `ipset-timeout yes`：条目超时取答案 TTL * 3。
 - `ipset-no-speed <set>`：应答 IP 做可达性探测，不可达者写入该 set。
 实现：新增 `src/dns_mw_ipset.rs`（与 nftset 中间件对称，Linux 注册），`DomainRule.ipsets` 走
@@ -215,6 +237,7 @@ Rust 侧在 `DnsMiddlewareHandler::search` 中判定（后台预取豁免），�
 ### 22.1 建议进默认配置（低风险、收益直接）
 
 ```conf
+
 # 并发上限：溢出直接 REFUSED，避免上游被打爆时本机堆积。默认已是 65535，显式写出便于容量规划
 max-query-limit 4096
 
@@ -234,20 +257,26 @@ data-dir /var/lib/smartdns
   互相拖累，内存上限设太小会在条数没满时就淘汰，表现为命中率下降。内存充裕的机器建议直接写 0（不限，
   即 C 版默认），只在路由器等小内存设备上按实际 RSS 预算收紧。2026-10-25 本机实测：常驻 222 条时，
   32 MiB 上限远未触顶。
+
 - `data-dir` 只影响**相对**路径解析；已经是绝对路径的 `cache-file` 行为不变。
 
 ### 22.2 日志与审计（排障用，默认保持关闭）
 
 ```conf
+
 # 审计默认关闭；开启后记录每条查询
 audit-enable yes
 audit-file /var/log/smartdns/audit.log
 audit-size 131072          # 单文件字节上限
 audit-num 5                # 轮转保留份数
 audit-SOA no               # 只有 SOA、无地址记录的应答不写审计（对齐 C 默认，减少噪声）
+
 # audit-console yes        # 同时打到控制台，只在临时抓现场时开
+
 # audit-syslog yes         # 审计改发 syslog（仅 unix，且需 audit-enable）
+
 # log-syslog yes           # tracing 日志额外转发 syslog（仅 unix；Windows 启动时打印一条不支持告警）
+
 # log-color no             # 默认开启着色；重定向到文件或 journald 时可关
 ```
 
@@ -266,13 +295,16 @@ local-ptr-enable yes                     # 默认开启；关闭后本机地址 
 - `local-domain` 有两条独立效果：① hosts/租约里 `<host>.lan` 与裸主机名互相命中；
   ② `.lan` 后缀查询路由到 `mdns` 上游组——**②需要额外 `mdns-lookup yes`**（默认关闭），
   否则 `mdns` 组为空，这类查询直接走普通上游。只想用①时不要顺手打开 `mdns-lookup`。
+
 - odhcpd 行格式按 C 版夹具对齐：`# <iface> <duid> <iaid> <hostname> ... <addr/prefix>`，
   主机名为第 4 列、地址取最后一列并剥掉 `/prefix`；`*` 占位主机名与注释行跳过。
+
 - 任一租约文件 mtime 变化即重载，不需要重启服务。
 
 ### 22.4 防火墙下发（Linux 专属）
 
 ```conf
+
 # nftset：set 规格为 <family>#<table>#<set>，family 取 ip / ip6 / inet
 nftset /example.com/#4:ip#filter#dns_v4,#6:ip6#filter#dns_v6
 nftset-timeout yes            # 元素超时 = 应答 TTL * 3（原实现恒为 0，即永不过期）
@@ -288,15 +320,18 @@ ipset-no-speed dns_nospeed
 
 - 两者都只在 Linux 生效：`nftset` 还需 feature `nft`（默认 `common` 已含），`ipset` 中间件仅在
   配置了 `ipset` 规则或 `ipset-no-speed` 时才注册。
+
 - `*-no-speed` 会在后台任务里对本次应答的每个 IP **逐个**做 ICMP 可达性探测（每个 2 s 超时，
   最坏 N × 2 s，但串行在 `tokio::spawn` 内，不拖慢给客户端的应答），不可达者写入配置的 set。
   **只在配置该指令时**才有这份开销；ICMP 无权限的环境（容器、非 root 服务）或 feature
   `disable_icmp_ping` 下不会生效。
+
 - 元素超时建议保持开启：关闭时条目永久驻留，域名换 IP 后 set 里仍是旧地址。
 
 ### 22.5 客户端维度的分组与过滤
 
 ```conf
+
 # 白名单：未匹配任何 client-rules 的客户端返回 REFUSED（后台预取豁免）
 acl-enable yes
 client-rules 192.168.1.0/24
@@ -312,6 +347,7 @@ group-match -g office -d example.com -c 192.168.1.0/24
 
 - `acl-enable yes` 前务必先把所有合法客户端段写全，否则开启瞬间会拒掉整个网段——包括本机回环
   之外的设备。建议先在日志里确认 `client-rules` 命中情况再切。
+
 - `ip-rules` 只在请求源 IP 命中 CIDR 时把对应集合并入本次查询；无匹配时复用全局集合，零额外拷贝。
 - `group-match` 不引入新运行时路径，纯展开，和手写两条指令等价；同一份配置里两种写法混用没问题。
 
@@ -327,12 +363,15 @@ bind-h3 [::]:443
 bind-cert-generate yes
 bind-cert-san dns.example.com,192.0.2.10
 bind-cert-validity-days 30
+
 # bind-cert-root-key-file /etc/smartdns/ca-key.pem    # 用该 PEM 私钥作为 CA 签发，否则自签
 ```
 
 - 自签只适合内网/测试：客户端仍需信任或跳过校验。生产仍应显式指定证书
-  （`bind-tls 853 -server-name dns.example.com -ssl-certificate /path/dns.example.com.crt -ssl-certificate-key /path/dns.example.com.key`），
+  （`bind-tls 853 -server-name dns.example.com -ssl-certificate
+    /path/dns.example.com.crt -ssl-certificate-key /path/dns.example.com.key`），
   `bind-cert-generate` 作为「证书还没申请下来也能先跑起来」的兜底。
+
 - `data-dir` 未配置时自签证书落在系统临时目录，重启容器/清理 tmp 会重新生成，导致客户端指纹变化。
 
 ### 22.7 上游协议与静态记录
@@ -351,12 +390,16 @@ force-no-CNAME no                                 # 开启后应答裁掉 CNAME 
 - ⚠️ `server-http3` / `server-h3` 只在**没写 scheme** 时补默认 `h3://`。写成
   `server-http3 https://doh.pub/dns-query` 会保留 `https`，静默变成一条 DoH 上游——
   要么写裸主机名，要么显式 `h3://`。
+
 - ⚠️ `srv-record` 的值顺序是 `<target>,<port>,<priority>,<weight>`，**不是** C 版的
   `priority weight port target`；写错顺序会得到可用的记录但优先级/端口全反。
+
 - `socket-buff-size` 在 bind 前设置，对 UDP/TCP/DoT/DoH/DoH3/DoQ 全部监听器生效（7 个绑定点见
   `src/server/mod.rs`）；Linux 上取值受 `net.core.rmem_max`/`wmem_max` 上限约束，超过会被静默截断。
   ⚠️ 只接受**纯整数字节**：写成 `512K` 这类后缀会解析失败并被静默忽略，等于没配（本机部署原先就是这样）。
-  同样只接受纯整数的还有 `cache-mem-size`、`max-query-limit`；`log-size` / `audit-size` 走 `Byte`，可以带后缀。
+  同样只接受纯整数的还有 `cache-mem-size`、`max-query-limit`；`log-size` / `audit-size` 走
+    `Byte`，可以带后缀。
+
 - `force-no-CNAME` 会破坏依赖 CNAME 链的客户端（部分 CDN 健康检查、`dnsmasq` 转发校验），
   默认关闭；只有确认下游只看地址时才开。
 

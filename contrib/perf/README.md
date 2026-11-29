@@ -1,11 +1,12 @@
 # SmartDNS Performance Suite
 
-This directory contains a scenario-based performance suite that targets specific runtime paths.
+This directory contains a scenario-based performance suite that targets specific
+  runtime paths.
 
 ## Scenarios and covered functionality
 
 | Scenario | Covered functionality |
-|---|---|
+| --- | --- |
 | `static_address_rule` | `AddressMiddleware` static response path, local UDP server path |
 | `hosts_file_lookup` | `DnsHostsMiddleware` hosts-file lookup path, hosts file mtime/signature cache |
 | `dnsmasq_lease_lookup` | `DnsmasqMiddleware` path, `LanClientStore` lease-file mtime cache |
@@ -37,10 +38,15 @@ The script prints the Markdown summary to stdout and writes:
 
 Useful knobs:
 
-- `--hosts-records`: scales hosts-file size for `DnsHostsMiddleware` cache-path sensitivity
+- `--hosts-records`: scales hosts-file size for `DnsHostsMiddleware` cache-path
+  sensitivity
+
 - `--lease-records`: scales dnsmasq lease-file size for cache-path sensitivity
-- `--prefill-domains`: scales cached-domain count for prefetch scheduler pressure
-- `--repeats`: repeats each scenario and uses median values to reduce run-to-run noise
+- `--prefill-domains`: scales cached-domain count for prefetch scheduler
+  pressure
+
+- `--repeats`: repeats each scenario and uses median values to reduce run-to-run
+  noise
 
 ## Compare two branches (or binaries)
 
