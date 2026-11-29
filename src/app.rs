@@ -43,8 +43,17 @@ pub struct StatsSnapshot {
     pub cache_miss_avg_query_time_ms: f64,
 }
 
-fn compute_interval_queries(cur_queries: u64, prev_queries: u64, has_previous: bool) -> u64 {
-    if !has_previous {
+/// 采样间隔超过此秒数时视为会话中断（面板关闭期间无采样），该点不承载
+/// 间隔统计意义：否则 7 小时未开面板后首帧会出现数万查询量的假尖峰。
+const INTERVAL_STATS_MAX_GAP_SECS: u64 = 300;
+
+fn compute_interval_queries(
+    cur_queries: u64,
+    prev_queries: u64,
+    elapsed_secs: u64,
+    has_previous: bool,
+) -> u64 {
+    if !has_previous || elapsed_secs > INTERVAL_STATS_MAX_GAP_SECS {
         0
     } else {
         cur_queries.saturating_sub(prev_queries)
@@ -52,8 +61,17 @@ fn compute_interval_queries(cur_queries: u64, prev_queries: u64, has_previous: b
 }
 
 /// 由相邻两次快照的累计计数/累计耗时算出间隔平均耗时（毫秒）。
-/// 累计值做差用 saturating_sub 防御计数回退；无查询样本时返回 0。
-fn compute_interval_avg_ms(cur_queries: u64, cur_ns: u64, prev_queries: u64, prev_ns: u64) -> f64 {
+/// 累计值做差用 saturating_sub 防御计数回退；无查询样本或间隔过长时返回 0。
+fn compute_interval_avg_ms(
+    cur_queries: u64,
+    cur_ns: u64,
+    prev_queries: u64,
+    prev_ns: u64,
+    elapsed_secs: u64,
+) -> f64 {
+    if elapsed_secs > INTERVAL_STATS_MAX_GAP_SECS {
+        return 0.0;
+    }
     let queries = cur_queries.saturating_sub(prev_queries);
     if queries == 0 {
         return 0.0;
@@ -243,11 +261,26 @@ impl App {
             .last_snapshot_miss_query_time_ns
             .swap(miss_time_ns, Ordering::Relaxed);
 
-        let interval_queries = compute_interval_queries(total, prev_total, !history.is_empty());
-        let avg_query_time_ms =
-            compute_interval_avg_ms(total, total_time_ns, prev_total, prev_total_time_ns);
-        let cache_miss_avg_query_time_ms =
-            compute_interval_avg_ms(miss, miss_time_ns, prev_miss, prev_miss_time_ns);
+        let elapsed_secs = history
+            .last()
+            .map(|last| now.saturating_sub(last.timestamp))
+            .unwrap_or(0);
+        let interval_queries =
+            compute_interval_queries(total, prev_total, elapsed_secs, !history.is_empty());
+        let avg_query_time_ms = compute_interval_avg_ms(
+            total,
+            total_time_ns,
+            prev_total,
+            prev_total_time_ns,
+            elapsed_secs,
+        );
+        let cache_miss_avg_query_time_ms = compute_interval_avg_ms(
+            miss,
+            miss_time_ns,
+            prev_miss,
+            prev_miss_time_ns,
+            elapsed_secs,
+        );
 
         if !skip_push {
             history.push(StatsSnapshot {
@@ -933,27 +966,45 @@ fn build_middleware(
 #[cfg(test)]
 mod tests {
     use super::{
-        StatsSnapshot, compute_interval_avg_ms, compute_interval_queries, should_refuse_query,
+        INTERVAL_STATS_MAX_GAP_SECS, StatsSnapshot, compute_interval_avg_ms,
+        compute_interval_queries, should_refuse_query,
     };
 
     /// 区间查询量：首个点无基线记 0；之后用累计值做差，计数回退也返回 0。
     #[test]
     fn test_interval_queries_uses_delta() {
-        assert_eq!(compute_interval_queries(100, 0, false), 0);
-        assert_eq!(compute_interval_queries(100, 0, true), 100);
-        assert_eq!(compute_interval_queries(300, 100, true), 200);
-        assert_eq!(compute_interval_queries(100, 100, true), 0);
-        assert_eq!(compute_interval_queries(50, 100, true), 0);
+        assert_eq!(compute_interval_queries(100, 0, 10, false), 0);
+        assert_eq!(compute_interval_queries(100, 0, 10, true), 100);
+        assert_eq!(compute_interval_queries(300, 100, 10, true), 200);
+        assert_eq!(compute_interval_queries(100, 100, 10, true), 0);
+        assert_eq!(compute_interval_queries(50, 100, 10, true), 0);
+    }
+
+    /// 采样间隔过长（面板关闭期间无采样）时区间统计归零，避免假尖峰。
+    #[test]
+    fn test_interval_stats_long_gap_returns_zero() {
+        let gap = INTERVAL_STATS_MAX_GAP_SECS + 1;
+        // 7 小时未开面板：38822 次查询不应表现为单个采样点的尖峰
+        assert_eq!(compute_interval_queries(44099, 5277, gap, true), 0);
+        assert_eq!(
+            compute_interval_avg_ms(44099, 800_000_000, 5277, 100_000_000, gap),
+            0.0
+        );
+        // 阈值边界内仍正常计算
+        assert_eq!(
+            compute_interval_queries(300, 100, INTERVAL_STATS_MAX_GAP_SECS, true),
+            200
+        );
     }
 
     /// 间隔耗时：用累计值做差，而非直接返回累计平均（后者趋平、看不到超时尖峰）。
     #[test]
     fn test_interval_avg_ms_uses_delta() {
         // 第 1 个间隔：100 次查询共 200ms → 2ms
-        assert_eq!(compute_interval_avg_ms(100, 200_000_000, 0, 0), 2.0);
+        assert_eq!(compute_interval_avg_ms(100, 200_000_000, 0, 0, 10), 2.0);
         // 第 2 个间隔：累计 300 次 / 800ms，减去上次 100 次 / 200ms → 200 次 / 600ms = 3ms
         assert_eq!(
-            compute_interval_avg_ms(300, 800_000_000, 100, 200_000_000),
+            compute_interval_avg_ms(300, 800_000_000, 100, 200_000_000, 10),
             3.0
         );
     }
@@ -962,7 +1013,7 @@ mod tests {
     #[test]
     fn test_interval_avg_ms_no_samples() {
         assert_eq!(
-            compute_interval_avg_ms(100, 200_000_000, 100, 200_000_000),
+            compute_interval_avg_ms(100, 200_000_000, 100, 200_000_000, 10),
             0.0
         );
     }
@@ -971,7 +1022,7 @@ mod tests {
     #[test]
     fn test_interval_avg_ms_counter_rollback() {
         assert_eq!(
-            compute_interval_avg_ms(50, 100_000_000, 100, 300_000_000),
+            compute_interval_avg_ms(50, 100_000_000, 100, 300_000_000, 10),
             0.0
         );
     }

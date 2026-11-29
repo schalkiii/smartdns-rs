@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+### fix(stats): 采样间隔过长时区间统计归零，消除假尖峰
+
+面板关闭期间无采样，重新打开时相邻快照可能相隔数小时；累计查询数做差会得到
+数万级的 `interval_queries`，在时间轴曲线上表现为单点假尖峰，间隔耗时均值同样失真。
+
+- 新增 `INTERVAL_STATS_MAX_GAP_SECS = 300`：相邻快照间隔超过 5 分钟时，
+  `interval_queries`、`avg_query_time_ms`、`cache_miss_avg_query_time_ms` 均记 0，
+  表示该点不承载间隔统计意义；累计基线仍正常 swap，下一采样点恢复正确。
+- 补充 `test_interval_stats_long_gap_returns_zero` 覆盖 7 小时跨度与阈值边界。
+
 ### feat(webui): 查询趋势加入区间查询量并统一整数坐标轴
 
 - 左右 Y 轴刻度统一四舍五入为整数，修复左轴浮点尾零与右轴固定 1 位小数；悬浮提示仍保留耗时 1 位小数。
