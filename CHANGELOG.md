@@ -17,6 +17,13 @@
 - `[profile.release]` 的 `opt-level` 从 `"z"` 改为 `3`：同一份代码实测
   吞吐再高约 8%；代价是 Linux 二进制从 11.4MB 增至 15.5MB。
 
+### test(socket): 信号量并发用例不再抢全局许可
+
+- `test_semaphore_limits_concurrency` 直接对进程级全局信号量做 `try_acquire`，
+  并行用例短暂占用许可时会随机失败（2026-12-02 推送前门禁实际踩到）。
+  现在用独立的 `new_socket_create_semaphore()` 实例验证同一并发上限，并断言
+  新实例带满许可，结果可复现。
+
 ### test(cache): 删除影子预取测试，补真实 prefetch 堆键单测
 
 - 删除 `tests/cache_prefetch_test.rs`：它自定义 `PrefetchConfig` /

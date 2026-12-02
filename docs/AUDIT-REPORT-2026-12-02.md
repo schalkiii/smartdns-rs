@@ -86,6 +86,7 @@
 | T-3 | `webui/src/` | 无测试框架，组件与数据转换零覆盖 | 中 | 前端回归靠手点 | 另立专项（需先选型 vitest，本轮不动前端） |
 | T-4 | `src/service/` | 服务定义、安装项、命令拼装无单测 | 低 | 平台差异靠人工验证 | 已知接受（Linux 专属代码需真机/容器验证；Windows 上无法编译覆盖） |
 | T-5 | `tests/` | 端到端链路（UDP 收包 → 缓存 → 假上游 → 应答）无测试文件 | 中 | 调度/限流/中间件顺序缺回归 | 部分修复（新增 `src/server/udp.rs` 真实 UDP 收发单测；app 级 e2e 仍待办） |
+| T-8 | `wire::connection_provider_tests` | 信号量并发用例直接抢进程级全局许可，并行用例会短暂占用，`try_acquire` 随机失败 | 中 | 推送/CI 随机红（2026-12-02 实际踩到） | 已修（改用独立实例验证同一并发上限） |
 
 ### 2.6 测试严谨性
 
@@ -120,6 +121,7 @@
 | T-2 | 删除影子测试，保留 `app.rs` 内真实逻辑单测；prefetch 堆键补 3 个单测 | 删除 `tests/stats_test.rs`、`tests/cache_prefetch_test.rs`；`src/dns_mw_cache.rs` | 全量测试仍绿 |
 | A-3 | UDP 改为多个接收循环，处理完直接 `send_to`，去掉单点 `UdpStream` 通道 | `src/server/udp.rs` | 新增真实 UDP 收发单测；dnsperf 对照见 `docs/PARITY-AND-PERF-2026-12-02.md` |
 | A-2 | 无审计消费者时跳过 `DnsAuditRecord`，直接填查询日志条目 | `src/dns_mw_audit.rs` | 全量测试；dnsperf 压测 |
+| T-8 | 信号量用例改用独立实例，构造逻辑抽 `new_socket_create_semaphore()` | `src/libdns/custom/connection_provider.rs`、`connection_provider_tests.rs` | 全量测试连跑；推送前门禁通过 |
 | E-1 | darwin 拆独立 job/workflow；`release`、`build-docker` 要求完整产物集 | `.github/workflows/{build,nightly,nightly-macos}.yml` | `python -c yaml.safe_load` 校验；`gh workflow view` |
 | E-2 | composite setup 默认 `rust_toolchain: 1.100.0` | `.github/actions/setup/action.yml` | 本地 `cargo +1.100.0 fmt/clippy` |
 | E-3/E-4/E-5 | 合并 cleanliness、去 stable pin、artifact v5、justfile 加 `--all-targets` | `test.yml`、`perf.yml`、`justfile` | YAML 校验 + 本地 `cargo clippy --all-targets` |
