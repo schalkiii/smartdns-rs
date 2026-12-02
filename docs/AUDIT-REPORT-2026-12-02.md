@@ -63,7 +63,8 @@
 | ID | 位置 | 问题 | 严重度 | 影响 | 本轮状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | A-1 | `src/app.rs` | 前台/后台批次的提交逻辑各写一遍，后台那份此前还漏了 permit 排队 | 中 | 两处纪律容易再次分叉 | 已修（后台补齐，逻辑仍各一份；抽公共函数留作后续） |
-| A-2 | `src/dns_mw_audit.rs` | 每条查询固定构造 `DnsAuditRecord` + `QueryLogEntry`（5–7 次小分配）并抢一次全局 `Mutex`，即使审计落盘关闭 | 中 | 高 QPS 下的常数开销；但 Top 域名/Top 拦截统计依赖该数据 | 待办（改语义需产品决策，见建议 A-2） |
+| A-2 | `src/dns_mw_audit.rs` | 每条查询固定构造 `DnsAuditRecord` + `QueryLogEntry`（5–7 次小分配）并抢一次全局 `Mutex`，即使审计落盘关闭 | 中 | 高 QPS 下的常数开销；但 Top 域名/Top 拦截统计依赖该数据 | 部分修复（无审计消费者时跳过 `DnsAuditRecord`，少 3 次克隆；查询日志仍常开，改语义需产品决策） |
+| A-3 | `src/server/udp.rs` | 所有 UDP 报文经单个 `UdpStream` 任务的 mpsc 通道收/发，单点串行 | 高 | 吞吐卡在约 5.4 万 QPS，只有 C 版的三分之一 | 已修（多接收循环 + 直接 `send_to`，实测 27–31 万 QPS） |
 
 ### 2.4 代码写法
 
@@ -81,10 +82,10 @@
 | ID | 位置 | 问题 | 严重度 | 影响 | 本轮状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | T-1 | `src/dns_mw_ns.rs` | 771 行、全项目最复杂的策略逻辑（FirstPing / FastestIp / FastestResponse / most_frequent_ip）只有 1 个联网 `#[ignore]` 测试 | 高 | 策略回归只能靠线上表现发现 | 已修（9 个纯函数单测） |
-| T-2 | `tests/stats_test.rs` | 影子实现：自定义 `StatsCounter` 不复用真实 crate，改坏真实现测试仍绿 | 中 | 虚假的安全感 | 已修（删除，真逻辑单测在 `app.rs`） |
-| T-3 | `webui/src/` | 无测试框架，组件与数据转换零覆盖 | 中 | 前端回归靠手点 | 待办（需先选型 vitest） |
-| T-4 | `src/service/` | 服务定义、安装项、命令拼装无单测 | 低 | 平台差异靠人工验证 | 待办 |
-| T-5 | `tests/` | 端到端链路（UDP 收包 → 缓存 → 假上游 → 应答）只有 cache prefetch 一个文件 | 中 | 调度/限流/中间件顺序缺回归 | 待办 |
+| T-2 | `tests/stats_test.rs`、`tests/cache_prefetch_test.rs` | 影子实现：自定义 `StatsCounter` / `PrefetchConfig`+`ExponentialBackoff`+`PrefetchRateLimiter`，不复用真实 crate（后者在 `src/` 里根本没有对应类型），改坏真实现测试仍绿 | 中 | 虚假的安全感 | 已修（两个文件都删除；真实逻辑单测在 `app.rs`，prefetch 堆键另有 3 个单测） |
+| T-3 | `webui/src/` | 无测试框架，组件与数据转换零覆盖 | 中 | 前端回归靠手点 | 另立专项（需先选型 vitest，本轮不动前端） |
+| T-4 | `src/service/` | 服务定义、安装项、命令拼装无单测 | 低 | 平台差异靠人工验证 | 已知接受（Linux 专属代码需真机/容器验证；Windows 上无法编译覆盖） |
+| T-5 | `tests/` | 端到端链路（UDP 收包 → 缓存 → 假上游 → 应答）无测试文件 | 中 | 调度/限流/中间件顺序缺回归 | 部分修复（新增 `src/server/udp.rs` 真实 UDP 收发单测；app 级 e2e 仍待办） |
 
 ### 2.6 测试严谨性
 
@@ -116,7 +117,9 @@
 | C-4 | 选中 IP 不在应答时记 error 并返回第一个可用应答；无应答返回 `NoConnections` | `src/dns_mw_ns.rs` | 新增 9 个单测（含缺失 IP、空应答） |
 | C-5 | `create_service_definition` 返回 `io::Result`；无管理器返回 `Unsupported`；删除 `runit` | `src/service/linux/mod.rs`、`src/service/mod.rs`、`src/main.rs`、删除 `src/service/linux/runit/mod.rs` | `cargo check`（Windows）；Linux 容器手工执行 `service install` 看错误文本 |
 | T-1 | 为 `most_frequent_ip`、`handle_strategy_result` 补边界/异常用例 | `src/dns_mw_ns.rs` | `cargo test dns_mw_ns`：9 passed |
-| T-2 | 删除影子测试，保留 `app.rs` 内真实逻辑单测 | 删除 `tests/stats_test.rs` | 全量测试仍绿 |
+| T-2 | 删除影子测试，保留 `app.rs` 内真实逻辑单测；prefetch 堆键补 3 个单测 | 删除 `tests/stats_test.rs`、`tests/cache_prefetch_test.rs`；`src/dns_mw_cache.rs` | 全量测试仍绿 |
+| A-3 | UDP 改为多个接收循环，处理完直接 `send_to`，去掉单点 `UdpStream` 通道 | `src/server/udp.rs` | 新增真实 UDP 收发单测；dnsperf 对照见 `docs/PARITY-AND-PERF-2026-12-02.md` |
+| A-2 | 无审计消费者时跳过 `DnsAuditRecord`，直接填查询日志条目 | `src/dns_mw_audit.rs` | 全量测试；dnsperf 压测 |
 | E-1 | darwin 拆独立 job/workflow；`release`、`build-docker` 要求完整产物集 | `.github/workflows/{build,nightly,nightly-macos}.yml` | `python -c yaml.safe_load` 校验；`gh workflow view` |
 | E-2 | composite setup 默认 `rust_toolchain: 1.100.0` | `.github/actions/setup/action.yml` | 本地 `cargo +1.100.0 fmt/clippy` |
 | E-3/E-4/E-5 | 合并 cleanliness、去 stable pin、artifact v5、justfile 加 `--all-targets` | `test.yml`、`perf.yml`、`justfile` | YAML 校验 + 本地 `cargo clippy --all-targets` |
@@ -126,17 +129,19 @@
 
 | ID | 做法 | 涉及文件 | 验证方式 | 优先级 | 并行性 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| T-5 | 起一个 `tests/e2e_dns_test.rs`：本地 UDP 假上游 + 真实 `app::serve`，断言缓存命中、REFUSED 限流、中间件顺序 | `tests/e2e_dns_test.rs`、`src/app.rs`（仅暴露测试钩子） | `cargo test --test e2e_dns_test` | P1 | 可并行（写集不与 A-2 重叠） |
-| A-2 | 审计中间件惰性化：仅在 `audit-enable` 或 WebUI 查询日志启用时构造 `QueryLogEntry`；Top 统计改用计数器而非保存全量条目 | `src/dns_mw_audit.rs`、`src/api/query_log.rs`、`src/api/stats.rs` | 压测前后 QPS 对比；Top 域名结果与旧版一致 | P1 | 需串行（与 T-5 共用 `app.rs` 测试钩子） |
+| T-5 | 起一个 `tests/e2e_dns_test.rs`：本地 UDP 假上游 + 真实 `app::serve`，断言缓存命中、REFUSED 限流、中间件顺序（UDP 收发本身已有 `src/server/udp.rs` 单测） | `tests/e2e_dns_test.rs`、`src/app.rs`（仅暴露测试钩子） | `cargo test --test e2e_dns_test` | P1 | 可并行 |
+| A-2 | 查询日志惰性化：仅在 WebUI 查询日志被访问时收集；Top 统计改用计数器而非保存全量条目 | `src/dns_mw_audit.rs`、`src/api/query_log.rs`、`src/api/stats.rs` | 压测前后 QPS 对比；Top 域名结果与旧版一致 | P2（剩余部分需产品决策） | 串行 |
 | T-3 | WebUI 引入 vitest + testing-library，先覆盖 `api.ts` 与趋势图数据转换 | `webui/package.json`、`webui/src/**` | `npm test` 进 CI | P2 | 可并行 |
 | T-4 | 为 `initd`/`systemd` 的服务文件内容与 `Installer` 项做快照测试 | `src/service/linux/*/mod.rs` | `cargo test service` | P2 | 可并行 |
 | D-6 | 补 `docs/CI.md`：job 拓扑、pin 升级流程、nightly 失败排查 | `docs/CI.md`、`AGENTS.md` | 文档评审 | P3 | 可并行 |
 
 ## 四、优先级与并行性
 
-- **P0（已完成）**：C-1、E-1、E-2、T-1、T-2。这五项分别对应「请求挂死」「发版随机红」「CI 随机红」「核心策略无测试」「假测试」。
-- **P1**：T-5（端到端回归）、A-2（审计中间件开销）。两者都碰 `src/app.rs` 的测试钩子，串行执行。
-- **P2**：T-3、T-4，写集互不重叠，可并行。
+- **P0（已完成）**：C-1、E-1、E-2、T-1、T-2、A-3。分别对应
+  「请求挂死」「发版随机红」「CI 随机红」「核心策略无测试」「假测试」
+  「UDP 单点吞吐」。
+- **P1**：T-5（app 级端到端回归）。
+- **P2**：T-3、T-4、A-2 剩余部分，写集互不重叠，可并行。
 - **P3**：D-6。
 
 `affected_files` 汇总（并行门禁输入）：
@@ -152,17 +157,26 @@
 ```text
 cargo fmt --all -- --check                       exit 0
 cargo clippy --all-targets -- -D warnings        exit 0（零 warning）
-cargo test --features disable_icmp_ping          419 + 10 = 429 passed / 0 failed / 13 ignored
+cargo test --workspace                           423 passed / 0 failed / 12 ignored
 python -c "yaml.safe_load(...)"                  8 个 workflow + composite action 全部通过
 ```
 
-性能基线（Windows，改动前 release，`contrib/perf/run_perf_suite.py`，8s × 64 并发 × 3 次）：
-QPS 16.6k–20.6k，p50 2.0–2.7ms，成功率 100%。该客户端是 Python（GIL 限制），
-只能做冒烟，不能衡量服务端微优化；C 版 vs Rust 版同环境对照见 `artifacts/perf/`。
+性能对照（WSL2，同机 C 版 `f378526` vs Rust 版，dnsperf `-l 8 -c 64 -T 8`，两轮）：
+
+| 场景 | C 版 QPS | Rust 版 QPS | Rust 平均延迟 |
+| :--- | ---: | ---: | ---: |
+| static | 139,263 – 141,291 | 272,494 – 308,589 | 0.23 – 0.28 ms |
+| hosts | 140,851 – 145,966 | 218,003 – 236,263 | 0.26 – 0.28 ms |
+
+全部 0 丢包、100% NOERROR。完整方法与口径见
+`docs/PARITY-AND-PERF-2026-12-02.md`。
+
+Windows 的 `contrib/perf/run_perf_suite.py` 用 Python 客户端，单机上限约
+2.3 万 QPS（本轮 21.8k–23.8k，成功率 100%），只适合回归，不能衡量服务端吞吐。
 
 ## 六、遗留与需要拍板
 
 1. `bind-cert-key-pass` 仍只解析不解密（`docs/port-gap-analysis.md` §22.9），加密私钥需先手工解密。
 2. OpenRC / Procd 服务管理器未实现（`TODO.md`），当前只支持 systemd / sysvinit。
-3. A-2 会改变 WebUI 查询日志/Top 统计的数据来源，属于产品语义变更，需确认后再动。
-4. T-3 需要引入前端测试依赖（vitest），会增加 `webui` 的安装体积。
+3. A-2 的剩余部分（查询日志惰性收集）会改变 WebUI「打开面板就能看到最近查询」的语义，属于产品决策，需确认后再动。
+4. T-3 需要引入前端测试依赖（vitest），会增加 `webui` 的安装体积，另立专项。

@@ -5,6 +5,26 @@
 
 ## [Unreleased]
 
+### perf(udp): 收包改为多循环直发，吞吐较 C 版高约 90%
+
+- 旧实现在单个 `UdpStream` 任务里收包、再经 mpsc 通道统一发包，所有 UDP
+  请求排在一个任务上，成为吞吐天花板（dnsperf 实测约 5.4 万 QPS）。
+- 现在按 CPU 数（上限 8）开多个接收循环，每个请求处理完直接在同一个
+  socket 上 `send_to`，收发都不再经过单点通道。
+- 同机对照 C 原版（`dnsperf -c 64 -T 8`）：static 场景 28.0–31.4 万 QPS
+  对 14.1–16.4 万，hosts 场景 28.6–31.0 万对 15.3–16.4 万，平均延迟
+  0.22–0.26ms 对 0.59–0.68ms，两个场景均 0 丢包、100% NOERROR。
+- `[profile.release]` 的 `opt-level` 从 `"z"` 改为 `3`：同一份代码实测
+  吞吐再高约 8%；代价是 Linux 二进制从 11.4MB 增至 15.5MB。
+
+### test(cache): 删除影子预取测试，补真实 prefetch 堆键单测
+
+- 删除 `tests/cache_prefetch_test.rs`：它自定义 `PrefetchConfig` /
+  `ExponentialBackoff` / `PrefetchRateLimiter`，而 `src/` 里根本没有这些类型，
+  11 个用例测的是不存在的抽象，真实现改坏也不会红。
+- 为真实的 `PrefetchKey`（就绪堆排序键）与 `shard_index_of` 补 3 个单测：
+  只按到期时间排序、同一时刻不同 Query 相等、分片索引稳定且在范围内。
+
 ### ci: 修复 macOS runner 抽风导致的整轮失败，CI 工具链改为固定版本
 
 - darwin 目标从 `build` 主矩阵拆成独立 job `build-macos`（`macos-15-intel`），

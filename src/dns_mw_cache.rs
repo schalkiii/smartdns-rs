@@ -585,7 +585,7 @@ const ON_HIT_PREFETCH_REMAINING_TTL: u32 = 600;
 
 /// prefetch 就绪堆的键：仅按过期时间 `Instant` 排序（Query 不参与比较，
 /// 因为 hickory 的 Query 未实现 Ord）。用于 BinaryHeap<Reverse<...>> 形成最小堆。
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct PrefetchKey(Instant, Query);
 
 impl PartialEq for PrefetchKey {
@@ -1816,5 +1816,56 @@ mod tests {
         };
         assert_eq!(task.query.name().to_string(), "test.com.");
         assert_eq!(task.rule_group.as_deref(), Some("group1"));
+    }
+
+    /// prefetch 就绪堆只按到期时间排序：早到期的小，Query 不参与比较。
+    #[test]
+    fn test_prefetch_key_orders_by_instant_only() {
+        let now = Instant::now();
+        let early = PrefetchKey(
+            now,
+            Query::query("early.example.".parse().unwrap(), RecordType::A),
+        );
+        let late = PrefetchKey(
+            now + Duration::from_secs(30),
+            Query::query("late.example.".parse().unwrap(), RecordType::A),
+        );
+
+        assert!(early < late);
+        assert!(late > early);
+        assert_ne!(early, late);
+    }
+
+    /// 同一到期时间、不同 Query 视为相等（Query 不实现 Ord，不能参与比较）。
+    #[test]
+    fn test_prefetch_key_equality_ignores_query() {
+        let at = Instant::now();
+        let a = PrefetchKey(
+            at,
+            Query::query("a.example.".parse().unwrap(), RecordType::A),
+        );
+        let b = PrefetchKey(
+            at,
+            Query::query("b.example.".parse().unwrap(), RecordType::AAAA),
+        );
+
+        assert_eq!(a, b);
+        assert_eq!(a.cmp(&b), std::cmp::Ordering::Equal);
+    }
+
+    /// 分片索引必须稳定（同一个 query 永远落同一片），且始终在范围内。
+    #[test]
+    fn test_shard_index_is_stable_and_in_range() {
+        let queries = [
+            Query::query("a.example.".parse().unwrap(), RecordType::A),
+            Query::query("b.example.".parse().unwrap(), RecordType::AAAA),
+            Query::query("c.example.".parse().unwrap(), RecordType::CNAME),
+        ];
+
+        for q in &queries {
+            let first = shard_index_of(q, CACHE_SHARD_COUNT);
+            assert_eq!(first, shard_index_of(q, CACHE_SHARD_COUNT));
+            assert!(first < CACHE_SHARD_COUNT);
+        }
     }
 }

@@ -296,8 +296,9 @@ tokio = { version = "1.46", features = ["full"] }
 
 
 [profile.release]
-# see: https://github.com/johnthagen/min-sized-rust
-strip = true    # Automatically strip symbols from the binary.
-opt-level = "z" # Optimize for size.
+strip = true  # Automatically strip symbols from the binary.
+# 这是 DNS 服务端，热路径性能优先于二进制体积：
+# opt-level="z" 会显著拖慢每查询处理（实测吞吐明显低于 C 版 -O2）。
+opt-level = 3
 lto = true
 codegen-units = 1

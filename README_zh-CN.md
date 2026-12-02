@@ -64,6 +64,9 @@ UDP/DoT/DoH 上游环境下连续数周运行所暴露）。重点如下：
   **预取管线修复**：基于堆的就绪队列（无全表扫描）、修复导致长期运行性能劣化的预取定时器泄漏、缓存分片锁、恢复否定缓存（NXDOMAIN/NODATA，含
   双栈 AAAA 未命中）——实测显著提升家庭网络下的缓存命中率。
 - **中间件热路径**：削减 DNS 中间件链路上的冗余内存分配。
+- **UDP 收包路径**：多个接收循环并在同一 socket 上直接回包，替代共享的 `UdpStream`
+  单通道——同机 dnsperf 实测 27.2–30.9 万 QPS，C 原版为 13.9–14.1 万（static 规则场景）。
+  完整对照见 `docs/PARITY-AND-PERF-2026-12-02.md`。
 
 ### 健壮性
 
@@ -163,7 +166,9 @@ SmartDNS，支持编译到 Windows、MacOS、Linux 以及 Android 的 Termux 环
 
 *夜构建版本可在
 [这里](https://github.com/schalkiii/smartdns-rs/actions/workflows/nightly.yml)
-获取。*
+获取；macOS 产物由独立的
+[macOS 夜构建](https://github.com/schalkiii/smartdns-rs/actions/workflows/nightly-macos.yml)
+提供，它的 runner 池单独隔离，macOS runner 抽不到时不会拖红主夜构建。*
 
 正式版本的发布资产覆盖下表中的目标。每个安装包都会附带自身的 `<file>-sha256sum.txt`，
 同时每个 release 还提供汇总的 `SHA256SUMS-<version>.txt`：

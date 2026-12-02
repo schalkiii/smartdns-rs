@@ -101,48 +101,63 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsAuditMiddl
 
         let duration = start.elapsed();
 
-        // 仅当存在磁盘/syslog/console 审计消费者时才格式化结果明细，
-        // 否则跳过（WebUI 查询日志只需要成功/失败状态），消除每请求的全量 Message 克隆。
-        let result_detail = if self.audit_output_enabled {
-            Some(fmt_result_detail(&res))
-        } else {
-            None
-        };
+        // 有审计消费者（文件/syslog/console）时才构造完整 DnsAuditRecord；
+        // 否则直接填 WebUI 查询日志条目，省掉 client/query/source 三次克隆。
+        if self.audit_output_enabled {
+            let audit = DnsAuditRecord {
+                id: req.id(),
+                date: now,
+                client: req.src().to_string(),
+                query: req.query().original().to_owned(),
+                result_ok: res.is_ok(),
+                result_detail: Some(fmt_result_detail(&res)),
+                elapsed: duration,
+                speed: ctx.fastest_speed,
+                lookup_source: ctx.source.clone(),
+                blocked: ctx.blocked,
+            };
 
-        let audit = DnsAuditRecord {
-            id: req.id(),
-            date: now,
-            client: req.src().to_string(),
-            query: req.query().original().to_owned(),
-            result_ok: res.is_ok(),
-            result_detail,
-            elapsed: duration,
-            speed: ctx.fastest_speed,
-            lookup_source: ctx.source.clone(),
-            blocked: ctx.blocked,
-        };
+            push_query_log(&self.query_log, QueryLogEntry::from(&audit));
 
-        // 查询日志只是诊断数据，锁被毒化不应让后续所有查询 panic：取回内部值继续用。
-        {
-            let mut q = self
-                .query_log
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            q.push_back(QueryLogEntry::from(&audit));
-            if q.len() > QUERY_LOG_MAX {
-                q.pop_front();
+            if self.audit_sender.try_send(audit).is_err() {
+                warn!("audit queue full, dropping audit record");
             }
-        }
+        } else {
+            let entry = QueryLogEntry {
+                time: now,
+                client: req.src().to_string(),
+                domain: req.query().original().name().to_utf8(),
+                query_type: req.query().query_type().to_string(),
+                elapsed_ms: duration.as_secs_f64() * 1000.0,
+                result: if res.is_ok() {
+                    "success".to_string()
+                } else {
+                    "failed".to_string()
+                },
+                speed_ms: if ctx.fastest_speed.is_zero() {
+                    None
+                } else {
+                    Some(ctx.fastest_speed.as_secs_f64() * 1000.0)
+                },
+                source: format!("{:?}", ctx.source),
+                blocked: ctx.blocked,
+            };
 
-        // debug!("{}", audit.to_string_without_date());
-
-        // 无审计消费者时接收端已 drop，发送必然失败：跳过发送，避免每请求一次
-        // try_send + warn 日志的开销。
-        if self.audit_output_enabled && self.audit_sender.try_send(audit).is_err() {
-            warn!("audit queue full, dropping audit record");
+            push_query_log(&self.query_log, entry);
         }
 
         res
+    }
+}
+
+/// 查询日志只是诊断数据，锁被毒化不应让后续所有查询 panic：取回内部值继续用。
+fn push_query_log(query_log: &Mutex<VecDeque<QueryLogEntry>>, entry: QueryLogEntry) {
+    let mut q = query_log
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    q.push_back(entry);
+    if q.len() > QUERY_LOG_MAX {
+        q.pop_front();
     }
 }
 

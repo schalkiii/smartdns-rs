@@ -98,6 +98,10 @@ UDP/DoT/DoH upstreams). Highlights:
   restored — measurably improving cache hit rate in home networks.
 - **Middleware hot path**: reduced redundant allocations in the DNS middleware
   chain.
+- **UDP receive path**: multiple receive loops with direct replies on the same
+  socket, instead of one shared `UdpStream` channel — 272k–309k QPS vs the C
+  original's 139k–141k on the same machine (dnsperf, static-rule scenario).
+  See `docs/PARITY-AND-PERF-2026-12-02.md` for the full comparison.
 
 ### Robustness
 
@@ -232,7 +236,11 @@ function coverage
 ## Installing
 
 _Nightly builds are available from the
-[nightly workflow](https://github.com/schalkiii/smartdns-rs/actions/workflows/nightly.yml)._
+[nightly workflow](https://github.com/schalkiii/smartdns-rs/actions/workflows/nightly.yml).
+macOS artifacts come from the separate
+[nightly macOS workflow](https://github.com/schalkiii/smartdns-rs/actions/workflows/nightly-macos.yml);
+its runner pool is isolated so an unavailable macOS runner cannot fail the
+main nightly._
 
 Release assets cover the targets below. Every package is published together with
 its own

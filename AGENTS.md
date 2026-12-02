@@ -229,8 +229,16 @@ MethodRouter
 
 ### git push 通道（本机）
 
-HTTPS push 会因坏 fd 挂（`send-pack` 内部 pipe "Bad file descriptor"，沙箱内外皆然）。
-用 SSH 推送：
+默认走 HTTPS + `gh` 的 keyring 凭证（`gh auth status` 显示 logged in，
+协议 https）。2026-12-02 验证 `git push origin main` 正常。
+
+```bash
+git push origin main
+```
+
+若 HTTPS 又出现 `send-pack` 内部 pipe 的 "Bad file descriptor"（历史上发生过），
+再改 SSH；前提是本机有可用的 GitHub SSH key，否则会 `Permission denied
+(publickey)`：
 
 ```bash
 GIT_SSH_COMMAND="ssh -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no" \
@@ -352,6 +360,16 @@ let servers = cfg.servers();
 实现 `Middleware<DnsContext, DnsRequest, DnsResponse, DnsError>`的`handle`，在需要时
 `next.run(ctx, req).await`放行；新增模块后在`src/dns_mw.rs`导出，并在`src/app.rs`
 的中间件链按顺序 `builder.with(...)`。参考 `src/dns_mw_cname.rs`与`src/dns_mw_zone.rs`。
+
+### UDP 收包热路径（改 `src/server/udp.rs` 必读）
+
+UDP 服务按 CPU 数（上限 8）开多个 `recv_loop`，每个请求处理完**直接在同一个
+socket 上 `send_to`**。不要再改回经 `UdpStream` 的 mpsc 通道统一收/发：那是单点
+串行，实测把吞吐压到约 5.4 万 QPS（C 版的三分之一）；现结构同机 dnsperf 实测
+27–31 万 QPS，高于 C 版。细节与复现命令见 `docs/PARITY-AND-PERF-2026-12-02.md`。
+
+`[profile.release]` 用 `opt-level = 3`。改回 `"z"` 会让吞吐再降约 8%（换 4MB
+体积），没有新的压测数据不要动。
 
 ### PTR Query Handling (Reverse Lookup)
 
