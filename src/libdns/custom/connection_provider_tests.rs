@@ -126,10 +126,18 @@ async fn test_socket_rate_limiter_concurrent() {
     );
 }
 
-/// 测试信号量限制并发创建数量
+/// 测试信号量限制并发创建数量。
+///
+/// 用独立实例而不是全局 `socket_create_semaphore()`：全局许可会被并行运行的
+/// 其它用例短暂占用，`try_acquire` 随机失败（2026-12-02 push 前门禁实际踩到）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_semaphore_limits_concurrency() {
-    let semaphore = socket_create_semaphore();
+    let semaphore = new_socket_create_semaphore();
+    assert_eq!(
+        semaphore.available_permits(),
+        SOCKET_CREATE_CONCURRENCY,
+        "新信号量应带有全部许可"
+    );
 
     let permit1 = semaphore.try_acquire();
     assert!(permit1.is_ok(), "应该能获取第 1 个许可");

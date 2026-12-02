@@ -489,11 +489,19 @@ async fn new_connection(
 /// 注意：信号量与速率限制器配合使用。速率限制器（200ms 间隔）是主防线，
 /// 信号量是辅助安全网，防止极端并发场景下的瞬时突发。
 /// 并发数设为 2，确保即使在最坏情况下也不会压垮 OS 缓冲。
+const SOCKET_CREATE_CONCURRENCY: usize = 2;
+
 static SOCKET_CREATE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// 构造一个新的信号量实例。与全局实例分开，测试才能在不抢进程级许可的情况下
+/// 验证「并发上限」这条规则（否则与并行用例互相干扰，随机失败）。
+fn new_socket_create_semaphore() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(SOCKET_CREATE_CONCURRENCY))
+}
 
 fn socket_create_semaphore() -> Arc<Semaphore> {
     SOCKET_CREATE_SEMAPHORE
-        .get_or_init(|| Arc::new(Semaphore::new(2)))
+        .get_or_init(new_socket_create_semaphore)
         .clone()
 }
 
