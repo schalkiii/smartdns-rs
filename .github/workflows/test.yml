@@ -55,18 +55,12 @@ jobs:
             grep -n -A20 'stdout ----' test.log | head -60
           fi
 
+  # 只保留一个 cleanliness job：GitHub 上三个 matrix 条目原本都在 ubuntu 上跑同一条
+  # `just cleanliness`（rust_target 只装 toolchain、不参与 clippy 目标选择），
+  # 结果完全重复，却把一次 lint 变更放大成三个红 job。跨目标的编译告警由
+  # compatibility job（RUSTFLAGS=-D warnings + cargo check --target）覆盖。
   cleanliness:
-    name: cleanliness ${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
+    name: cleanliness
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -75,21 +69,10 @@ jobs:
       - name: Setup
         uses: ./.github/actions/setup
         with:
-          rust_target: ${{ matrix.target }}
-
-      - name: Install Rust Toolchain Components
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-          target: ${{ matrix.target }}
-
-
+          rust_components: rustfmt,clippy
 
       - name: Clippy & Rustfmt
         run: just cleanliness
-        env:
-          USE_CROSS: ${{ matrix.os == 'ubuntu-latest' }}
       
   compatibility:
     name: compatibility ${{ matrix.target }}

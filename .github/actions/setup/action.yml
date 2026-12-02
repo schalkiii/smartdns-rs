@@ -7,9 +7,9 @@ inputs:
     required: false
     default: "true"
   rust_toolchain:
-    description: "Rust toolchain channel/version."
+    description: "Rust toolchain channel/version. Pinned rather than 'stable': a floating stable silently introduced new lints in 2026-11 (1.100.0) and turned every cleanliness job red without any code change. Bump this together with the lint fixes in one PR."
     required: false
-    default: "stable"
+    default: "1.100.0"
   rust_target:
     description: "Rust target triple to install."
     required: false

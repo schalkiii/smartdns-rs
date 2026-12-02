@@ -9,6 +9,11 @@ on:
       - ci*
   workflow_dispatch:
 
+# 同一时刻只跑一个 nightly：上一轮没结束就排队，避免多轮共享 ghcr tag 互相覆盖。
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
 jobs:
   build:
     # caller 的 permissions 是 reusable workflow 的权限天花板，
@@ -19,6 +24,7 @@ jobs:
       packages: write
     uses: ./.github/workflows/build.yml
     with:
-      # macOS 托管 runner 间歇性不可用（排队超时取消），nightly 把它设为 best-effort，
-      # 避免单个 macOS 任务取消把整 run 标红并连带跳过 build-docker。
-      macos_optional: true
+      # macOS 不参与 nightly：托管 runner 抽不到时 job 会被 cancelled，而
+      # continue-on-error 对 cancelled 无效，会把整轮 nightly 判红并连带跳过 build-docker。
+      # darwin 的日常编译验证由 nightly-macos.yml 独立承担，失败只影响它自己。
+      include_macos: false

@@ -37,7 +37,6 @@ jobs:
       - name: Setup
         uses: ./.github/actions/setup
         with:
-          rust_toolchain: stable
           install_cross: "false"
           install_wix: "false"
           install_cargo_edit: "false"
@@ -118,7 +117,7 @@ jobs:
             }
 
       - name: Upload perf artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: perf-results
           path: artifacts/perf/

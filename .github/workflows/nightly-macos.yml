@@ -1,0 +1,56 @@
+# .github/workflows/nightly-macos.yml
+#
+# darwin 的日常编译验证。独立于 nightly.yml：GitHub 托管的 macOS runner 会间歇性
+# 分配不到（排队后被 cancelled，runner_id=0、steps=0），而被 cancelled 的 job 会让
+# 整个 run 判失败，continue-on-error 救不回来。放在独立 workflow 里，它抽风只红自己，
+# 不会连带 Nightly builds 和 ghcr 镜像。
+#
+# 发版时 darwin 仍由 build.yml 的 build-macos job 强制构建（include_macos 默认 true），
+# 缺包就不发布；这里只负责“提前一天发现 macOS 编译坏了”。
+name: Nightly macOS
+
+on:
+  schedule:
+    # 与 nightly.yml（03:30 UTC）错开，避免两个 run 同时抢 macOS 池。
+    - cron: '30 5 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-macos
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+          - target: aarch64-apple-darwin
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          rust_target: ${{ matrix.target }}
+
+      - name: Build
+        run: just build --release --no-default-features --features default --target=${{ matrix.target }}
+
+      - name: Package
+        run: just target=${{ matrix.target }} pack
+        shell: bash
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: smartdns-${{ matrix.target }}-nightly
+          retention-days: 7
+          path: |
+            dist/*.zip
+            dist/*sha256sum.txt

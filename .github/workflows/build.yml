@@ -16,11 +16,11 @@ on:
         type: boolean
         description: "Identify the release as a prerelease. Defaults to false"
         required: false
-      macos_optional:
+      include_macos:
         type: boolean
-        description: "Treat macOS (darwin) build legs as best-effort. GitHub-hosted macOS runners are intermittently unavailable (queued >15min then cancelled with zero steps); when true a cancelled/failed macOS leg does not fail the run or block downstream jobs. Nightly builds enable this; tagged releases keep macOS mandatory."
+        description: "Build the two darwin targets in a dedicated job. Nightly passes false: GitHub-hosted macOS runners are intermittently unavailable (queued, then cancelled with zero steps), and a cancelled job fails the whole run even with continue-on-error, so the flaky pool must stay out of runs that must stay green. Tagged releases keep the default true so every release ships both darwin artifacts or fails loudly."
         required: false
-        default: false
+        default: true
 
   workflow_dispatch:
     inputs:
@@ -70,20 +70,10 @@ jobs:
           # 不做 windows-gnu 目标：runner 上缺 MinGW linker（x86_64 需额外装、i686 直接找不到
           # `i686-w64-mingw32-gcc`），且 wix.wxs 的 Package/Component 写死，GNU 安装包会与
           # MSVC 版共用同一 UpgradeCode 而互相覆盖安装。
-          # ---------------- macOS ----------------
-          # 显式指定标签，不用 macos-latest：2026-10-30 macos-latest（已指向 macos-26）连续
-          # 一小时分配不到 runner，任务空转 15 分钟后被取消（runner_id=0、steps=0），
-          # v0.13.9 的 release job 因此被跳过；同一时段 Apple Silicon 池（macos-14）也拿不到，
-          # 只有 Intel 池能正常起任务。两个 darwin 目标统一在 macos-15-intel 上构建，
-          # aarch64 由 rustup target 交叉编译（同一 SDK，无需额外工具链）。
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            archive: zip
-            optional: ${{ inputs.macos_optional }}
-          - target: aarch64-apple-darwin
-            os: macos-15-intel
-            archive: zip
-            optional: ${{ inputs.macos_optional }}
+          # macOS 不在此矩阵：见下方 build-macos job。GitHub 托管的 macOS runner 会
+          # 间歇性分配不到（排队后被取消，runner_id=0、steps=0），被取消的 job 会直接把
+          # 整个 run 判失败——continue-on-error 对 cancelled 无效。把它拆成独立 job
+          # 并由 include_macos 控制，nightly 才不会被这个池拖红。
           # ---------------- Linux (glibc) ----------------
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
@@ -133,8 +123,9 @@ jobs:
           #   archive: tar.gz tar.xz tar.zst
 
     runs-on: ${{matrix.os}}
-    # 目前矩阵内目标全部稳定通过，没有条目使用 optional；保留该开关是为了以后新增未验证目标时
-    # 先以 optional 试跑，失败不阻塞 release job（x86_64-pc-windows-gnu 就是这么被隔离的）。
+    # 新增未验证目标时可给矩阵条目加 optional: true，失败不阻塞 release；但注意
+    # continue-on-error 只覆盖 failure，不覆盖 cancelled——容易抢不到 runner 的平台
+    # （如 macOS）必须像 build-macos 那样拆成独立 job/workflow，否则仍会拖红整个 run。
     continue-on-error: ${{ matrix.optional == true }}
     steps:
       - name: Checkout
@@ -174,12 +165,65 @@ jobs:
             dist/*.msi
             dist/*sha256sum.txt
 
+  # darwin 单独成 job：只有这个池会间歇性分配不到 runner，隔离后它的取消/失败
+  # 只影响发版（include_macos=true 时必须成功），不会拖红 nightly。
+  # 两个目标统一在 macos-15-intel 上构建：macos-latest（现指向 macos-26）在 2026-10-30
+  # 连续一小时分配不到 runner；Apple Silicon 池（macos-14）同期也拿不到，只有 Intel 池
+  # 能正常起任务。aarch64 由 rustup target 交叉编译（同一 SDK，无需额外工具链）。
+  build-macos:
+    name: build ${{ matrix.target }} ${{ inputs.version }}
+    if: ${{ inputs.include_macos }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+          - target: aarch64-apple-darwin
+    runs-on: macos-15-intel
+    # runner 分配排队不计入 timeout；这里限的是真正跑起来之后的编译+打包时长。
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version }}
+
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          rust_target: ${{ matrix.target }}
+
+      - name: Build
+        run: just build --release --no-default-features --features ${{ inputs.features }} --target=${{ matrix.target }}
+
+      - name: Package
+        run: just target=${{ matrix.target }} pack
+        shell: bash
+
+      - name: Compute release label
+        id: release_label
+        uses: ./.github/actions/sanitize-label
+        with:
+          raw_label: ${{ inputs.version || github.ref_name }}
+          fallback_sha: ${{ github.sha }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: smartdns-${{ matrix.target }}-${{ steps.release_label.outputs.value }}
+          retention-days: 30
+          path: |
+            dist/*.zip
+            dist/*sha256sum.txt
+
   # 单点聚合发布：所有目标构建完成后，一次性下载全部 artifact 并发布到同一个 release。
   # 同时汇总所有资产的 SHA-256，避免用户逐包校验。
   release:
     name: release ${{ inputs.version }}
-    if: ${{ startsWith(inputs.version, 'v') }}
-    needs: build
+    # 发版要求全部目标成功：macOS 缺失（失败或被跳过）时宁可不发布，也不静默发出少两个包的
+    # release。nightly 的 version 为空，本 job 本来就不会跑。
+    if: ${{ always() && startsWith(inputs.version, 'v') && needs.build.result == 'success' && needs.build-macos.result == 'success' }}
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     # job 级 permissions 会覆盖 workflow 级，发布 release 需要 contents:write
     permissions:
@@ -283,7 +327,10 @@ jobs:
     permissions:
       contents: read
       packages: write
-    needs: build
+    # 只在完整产物集构建成功后才推镜像：发版时 macOS 失败则该版本的 release 与镜像
+    # 一起跳过，避免 ghcr 上出现没有对应 release 的 tag；nightly 的 macOS 为 skipped，照常运行。
+    needs: [build, build-macos]
+    if: ${{ always() && needs.build.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4

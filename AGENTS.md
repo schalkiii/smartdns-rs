@@ -533,9 +533,10 @@ Division of labour inside `build.yml`:
 
 | Job | Responsibility |
 | :--- | :--- |
-| `build` | one matrix target each: compile →`just pack` → upload artifact only |
-| `release` | download every artifact, aggregate`SHA256SUMS-<version>.txt`, publish the GitHub Release once |
-| `build-docker` | multi-arch image from the Linux musl artifacts |
+| `build` | one matrix target each (Linux/Windows): compile →`just pack` → upload artifact only |
+| `build-macos` | the two darwin targets on `macos-15-intel`, isolated from the main matrix (see below) |
+| `release` | download every artifact, aggregate`SHA256SUMS-<version>.txt`, publish the GitHub Release once; needs `build` + `build-macos` |
+| `build-docker` | multi-arch image from the Linux musl artifacts; only runs when the full artifact set succeeded |
 
 ⚠️ **Never add a `softprops/action-gh-release`step to the`build` matrix job.**
   When several
@@ -547,11 +548,16 @@ Publishing must stay in the single `release`job behind`needs: build`.
 
 Notes on the matrix:
 
-- Introduce a new target with `optional: true` (maps to job-level
-  `continue-on-error`) so an
-  unproven toolchain cannot block the release, then drop the flag once it has
-    shipped successfully.
-  No target currently carries it — all 15 entries in the matrix pass.
+- Keep flaky platforms in their **own job/workflow**. `continue-on-error` only
+  covers `failure`, **not `cancelled`**: when the macOS runner pool hands out
+  nothing, the job is cancelled and the whole run (including
+  `release`/`build-docker`) turns red. That is why darwin now lives in
+  `build-macos` and nightly darwin in `nightly-macos.yml`; both call `build.yml`
+  with `include_macos: true/false`.
+- Do not reintroduce a `macos_optional`-style best-effort input: it cannot
+  rescue a cancelled job. If a new unproven toolchain must be tried, give it
+  its own `continue-on-error` job and keep it out of `release`'s `needs` until
+  it is proven.
 
 - No `*-pc-windows-gnu` target: the runner lacks a MinGW linker, and because
   `wix.wxs` hard-codes
@@ -786,6 +792,12 @@ cargo fmt --check && cargo clippy --all-targets
 rustfmt 格式偏差照样让 CI 挂掉。**写完代码固定动作：`cargo fmt`（直接改）→
 `cargo clippy --all-targets`（零 warning）→ `cargo test` → 才可提交。**
 Edit 工具手改的代码最容易违反 fmt（多行换行/缩进与 rustfmt 期望不一致），肉眼无法判断，必须机器检查。
+
+CI 的 Rust 版本固定在 `.github/actions/setup/action.yml` 的 `rust_toolchain` 默认值
+（当前 `1.100.0`），不再跟随浮动的 `stable`。2026-11-09 stable 升到 1.100 时引入了
+`unfulfilled_lint_expectations` 等新 lint，cleanliness 三个 job 一起变红，代码本身没改过。
+升级这个 pin 时，必须把新 lint 的修复放在同一个 PR 里，并在本地用同版本
+（`cargo +1.100.0 fmt --check && cargo +1.100.0 clippy --all-targets`）验证。
 
 1. Show the user what you've staged with `git diff --staged`
 2. Wait for user confirmation before committing

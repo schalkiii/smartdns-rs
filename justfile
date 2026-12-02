@@ -173,8 +173,10 @@ fmt: patch
   {{cargo}} fmt --all
 
 # Check the clippy and format.
+# --all-targets 与 CI 硬门槛 / AGENTS.md 的写法保持一致：tests/benches 里的代码
+# 也在 lint 范围内，否则“本地过了、CI 挂”只会以一个 job 变红的形式暴露。
 cleanliness: patch
-  cargo clippy -- -D warnings
+  cargo clippy --all-targets -- -D warnings
   cargo fmt --all -- --check
 
 
