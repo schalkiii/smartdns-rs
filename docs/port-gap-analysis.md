@@ -418,4 +418,18 @@ debug-save-fail-packet-dir /var/tmp/smartdns-fail   # 默认 /tmp/smartdns
 
 - `bind-cert-key-pass`：能被解析并存进配置（`RuntimeConfig::bind_cert_key_pass`），但加载私钥时
   不会用它解密，属于**写了也没用**的指令。加密私钥请先自行解密成明文 PEM，再配 `bind-cert-key`。
-  其余 C 版指令均已按语义接线；本项也是 `TODO.md` 中唯一未勾选项。
+  其余 C 版指令均已按语义接线；本项是 `TODO.md` 里配置指令中唯一未勾选项
+  （`TODO.md` 服务管理器部分的 OpenRC / Procd 未实现，属另一类）。
+
+## 23. Rust 版新增的可观测指标（非 C 指令）
+
+以下内容 C 版没有对应配置项，不存在移植缺口，记录在此避免后续审计重复登记：
+
+- `GET /api/stats`：`StatsSnapshot` 含累计查询量、缓存命中、区间查询量与
+  区间平均耗时。快照由后台每 10 秒固定采样，环形历史保留 120 点（约 20 分钟），
+  接口本身只读，多次请求不会改变曲线。
+- 区间统计（`interval_queries`、`avg_query_time_ms`、
+  `cache_miss_avg_query_time_ms`）用相邻快照的累计值做差；相邻间隔超过
+  `INTERVAL_STATS_MAX_GAP_SECS = 300` 秒时记 0，避免休眠后出现假尖峰。
+- `/api/query_log` 的环形缓冲保留最近 1000 条查询，用于 WebUI 排障；
+  与 C 版 `audit` 落盘互不影响。

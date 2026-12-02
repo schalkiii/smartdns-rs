@@ -143,7 +143,13 @@ impl Cli {
                 command: service_command,
             } => {
                 use ServiceCommands::*;
-                let sm = crate::service::service_manager();
+                let sm = match crate::service::service_manager() {
+                    Ok(sm) => sm,
+                    Err(err) => {
+                        error!("{err}");
+                        return;
+                    }
+                };
                 let output = match service_command {
                     Install => sm.install(),
                     Uninstall { purge } => sm.uninstall(purge, false),

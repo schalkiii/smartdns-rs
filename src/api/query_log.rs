@@ -36,7 +36,7 @@ async fn query_log(
     // 复制环形缓冲内容（最新在尾部，反转到最新在前）。
     let entries: Vec<crate::dns_mw_audit::QueryLogEntry> = {
         let ring = state.app.query_log();
-        let q = ring.lock().unwrap();
+        let q = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         q.iter().rev().cloned().collect()
     };
 

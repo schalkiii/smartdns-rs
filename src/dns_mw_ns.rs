@@ -218,17 +218,35 @@ fn handle_strategy_result(result: IpStrategyResult) -> Result<DnsResponse, Looku
     match result {
         IpStrategyResult::DirectResponse(response) => Ok(*response),
         IpStrategyResult::SelectedIp(selected_ip, ok_tasks, _err_tasks) => {
-            for mut res in ok_tasks {
-                let record = res
+            let mut ok_tasks = ok_tasks;
+            let found = ok_tasks.iter().position(|res| {
+                res.answers()
+                    .iter()
+                    .any(|r| matches!(r.data().ip_addr(), Some(ip) if ip == selected_ip))
+            });
+
+            if let Some(index) = found {
+                let mut res = ok_tasks.swap_remove(index);
+                if let Some(record) = res
                     .take_answers()
                     .into_iter()
-                    .find(|r| matches!(r.data().ip_addr(), Some(ip) if ip == selected_ip));
-                if let Some(record) = record {
+                    .find(|r| matches!(r.data().ip_addr(), Some(ip) if ip == selected_ip))
+                {
                     res.add_answer(record);
                     return Ok(res);
                 }
             }
-            unreachable!("selected_ip 必定存在于 ok_tasks 中")
+
+            // selected_ip 来自 ok_tasks 的应答，正常不会走到这里；若上游应答在
+            // 过滤/别名展开后发生变化，退回第一个可用应答，避免 panic 整个进程。
+            error!(
+                "selected ip {} not found in answers, fall back to the first response",
+                selected_ip
+            );
+            ok_tasks
+                .into_iter()
+                .next()
+                .ok_or_else(|| ProtoErrorKind::NoConnections.into())
         }
         IpStrategyResult::Fallback(ok_tasks, err_tasks) => match ok_tasks.into_iter().next() {
             Some(lookup) => Ok(lookup),
@@ -681,6 +699,7 @@ async fn per_nameserver_lookup_ip(
 mod tests {
     use std::str::FromStr;
 
+    use crate::libdns::proto::op::Query;
     use crate::libdns::proto::rr::rdata::opt::ClientSubnet;
 
     use super::*;
@@ -767,5 +786,116 @@ mod tests {
                 }
                 assert!(success);
             });
+    }
+
+    fn a_response(name: &str, ips: &[&str]) -> DnsResponse {
+        let name: Name = name.parse().unwrap();
+        let query = Query::query(name.clone(), RecordType::A);
+        let records = ips
+            .iter()
+            .map(|ip| {
+                let ip: std::net::Ipv4Addr = ip.parse().unwrap();
+                Record::from_rdata(name.clone(), 60, RData::A(ip.into()))
+            })
+            .collect::<Vec<_>>();
+        DnsResponse::new_with_max_ttl(query, records)
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn test_most_frequent_ip_returns_majority() {
+        let first = a_response("example.com.", &["1.1.1.1", "2.2.2.2"]);
+        let second = a_response("example.com.", &["1.1.1.1"]);
+
+        assert_eq!(most_frequent_ip(&[first, second]), Some(ip("1.1.1.1")));
+    }
+
+    #[test]
+    fn test_most_frequent_ip_without_answers() {
+        assert_eq!(most_frequent_ip(&[]), None);
+        assert_eq!(most_frequent_ip(&[a_response("example.com.", &[])]), None);
+    }
+
+    #[test]
+    fn test_handle_strategy_result_selected_ip_keeps_only_selected_answer() {
+        let res = a_response("example.com.", &["1.1.1.1", "2.2.2.2", "3.3.3.3"]);
+
+        let out = handle_strategy_result(IpStrategyResult::SelectedIp(
+            ip("2.2.2.2"),
+            vec![res],
+            vec![],
+        ))
+        .unwrap();
+
+        assert_eq!(out.ip_addrs(), vec![ip("2.2.2.2")]);
+        assert_eq!(out.query().name().to_utf8(), "example.com.");
+        assert_eq!(out.query().query_type(), RecordType::A);
+    }
+
+    #[test]
+    fn test_handle_strategy_result_selected_ip_missing_falls_back() {
+        let res = a_response("example.com.", &["1.1.1.1"]);
+
+        let out = handle_strategy_result(IpStrategyResult::SelectedIp(
+            ip("9.9.9.9"),
+            vec![res],
+            vec![],
+        ))
+        .unwrap();
+
+        assert_eq!(out.ip_addrs(), vec![ip("1.1.1.1")]);
+    }
+
+    #[test]
+    fn test_handle_strategy_result_selected_ip_without_answers_is_no_connections() {
+        let err =
+            handle_strategy_result(IpStrategyResult::SelectedIp(ip("9.9.9.9"), vec![], vec![]))
+                .unwrap_err();
+
+        assert!(err.is_no_connections());
+    }
+
+    #[test]
+    fn test_handle_strategy_result_fallback_prefers_success() {
+        let ok = a_response("example.com.", &["1.1.1.1"]);
+        let timeout: LookupError = ProtoErrorKind::Timeout.into();
+
+        let out =
+            handle_strategy_result(IpStrategyResult::Fallback(vec![ok], vec![timeout])).unwrap();
+
+        assert_eq!(out.ip_addrs(), vec![ip("1.1.1.1")]);
+    }
+
+    #[test]
+    fn test_handle_strategy_result_fallback_without_success_returns_error() {
+        let timeout: LookupError = ProtoErrorKind::Timeout.into();
+
+        let err =
+            handle_strategy_result(IpStrategyResult::Fallback(vec![], vec![timeout])).unwrap_err();
+
+        assert!(!err.is_no_connections());
+    }
+
+    #[test]
+    fn test_handle_strategy_result_fallback_without_any_result_is_no_connections() {
+        let err = handle_strategy_result(IpStrategyResult::Fallback(vec![], vec![])).unwrap_err();
+
+        assert!(err.is_no_connections());
+    }
+
+    #[test]
+    fn test_handle_strategy_result_direct_response_and_error() {
+        let res = a_response("example.com.", &["1.1.1.1"]);
+
+        let out = handle_strategy_result(IpStrategyResult::DirectResponse(Box::new(res.clone())))
+            .unwrap();
+        assert_eq!(out, res);
+
+        let no_conn: LookupError = ProtoErrorKind::NoConnections.into();
+        let err = handle_strategy_result(IpStrategyResult::Error(no_conn)).unwrap_err();
+        assert!(err.is_no_connections());
     }
 }

@@ -122,9 +122,12 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsAuditMiddl
             blocked: ctx.blocked,
         };
 
-        // 写入 WebUI 查询日志环形缓冲（内存，非持久化）。
+        // 查询日志只是诊断数据，锁被毒化不应让后续所有查询 panic：取回内部值继续用。
         {
-            let mut q = self.query_log.lock().unwrap();
+            let mut q = self
+                .query_log
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             q.push_back(QueryLogEntry::from(&audit));
             if q.len() > QUERY_LOG_MAX {
                 q.pop_front();

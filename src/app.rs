@@ -47,6 +47,9 @@ pub struct StatsSnapshot {
 /// 间隔统计意义：否则 7 小时未开面板后首帧会出现数万查询量的假尖峰。
 const INTERVAL_STATS_MAX_GAP_SECS: u64 = 300;
 
+/// 统计快照的固定采样间隔（秒）。120 个点覆盖约 20 分钟。
+const STATS_SAMPLE_INTERVAL_SECS: u64 = 10;
+
 fn compute_interval_queries(
     cur_queries: u64,
     prev_queries: u64,
@@ -77,6 +80,24 @@ fn compute_interval_avg_ms(
         return 0.0;
     }
     cur_ns.saturating_sub(prev_ns) as f64 / queries as f64 / 1_000_000.0
+}
+
+/// 环形历史容量：120 点 × 10s ≈ 20 分钟。
+const STATS_HISTORY_CAP: usize = 120;
+
+/// 把快照追加进环形历史：同一秒只保留一个点（后台定时采样与手动触发可能落在同一秒），
+/// 超过容量时丢弃最早的点。
+fn push_stats_snapshot(history: &mut Vec<StatsSnapshot>, snapshot: StatsSnapshot) {
+    if history
+        .last()
+        .is_some_and(|last| last.timestamp == snapshot.timestamp)
+    {
+        return;
+    }
+    history.push(snapshot);
+    if history.len() > STATS_HISTORY_CAP {
+        history.remove(0);
+    }
 }
 
 impl App {
@@ -235,11 +256,6 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        // 快照按秒去重：/api/stats 是 GET，多开面板、react-query 重试或探针都会
-        // 额外触发采样；同一秒只保留一个点，避免时间轴被压缩、间隔耗时被摊薄。
-        // 注意：即使跳过 push，下方累计基线仍必须 swap 更新，否则下一个点的
-        // 间隔做差会把跳转过的查询都算进去。
-        let skip_push = history.last().is_some_and(|last| last.timestamp == now);
 
         let total = self.total_queries();
         let total_time_ns = self.total_query_time_ns.load(Ordering::Relaxed);
@@ -248,6 +264,8 @@ impl App {
 
         // 用累计值做差得到本采样间隔的平均耗时：累计平均会随样本增多趋平，
         // 趋势图上看不到超时尖峰，间隔值才能反映每个采样窗口的真实查询体验。
+        // 注意：即使本秒被去重跳过 push，累计基线也必须 swap 更新，否则下一个点的
+        // 间隔做差会把跳过的这段时间都算进去。
         let prev_total = self
             .last_snapshot_total_queries
             .swap(total, Ordering::Relaxed);
@@ -282,19 +300,17 @@ impl App {
             elapsed_secs,
         );
 
-        if !skip_push {
-            history.push(StatsSnapshot {
+        push_stats_snapshot(
+            &mut history,
+            StatsSnapshot {
                 timestamp: now,
                 total_queries: total,
                 cache_hits: query_hits,
                 interval_queries,
                 avg_query_time_ms,
                 cache_miss_avg_query_time_ms,
-            });
-            if history.len() > 120 {
-                history.remove(0);
-            }
-        }
+            },
+        );
     }
 
     pub async fn stats_history(&self) -> Vec<StatsSnapshot> {
@@ -478,6 +494,22 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
     runtime.block_on(app.init());
 
     {
+        // 统计快照由后台定时采样，而不是由 GET /api/stats 顺带写入：
+        // 1) GET 变成纯读，幂等语义成立，多客户端/重试不会污染时间轴；
+        // 2) 没人打开面板时趋势图也持续有数据，而不是“只有看着的时候才有曲线”。
+        let app = app.clone();
+        runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(STATS_SAMPLE_INTERVAL_SECS));
+            // 机器休眠/调度延迟后不要补发一串连击，直接按当前时刻继续。
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                app.add_stats_snapshot(app.cache_hit_queries()).await;
+            }
+        });
+    }
+
+    {
         let app = app.clone();
         runtime.spawn(async move {
             use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
@@ -566,12 +598,20 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
                     }
                 }
 
-                if !bg_batch.is_empty()
-                    && let Ok(permit) = background_concurrency.clone().try_acquire_owned()
-                {
+                if !bg_batch.is_empty() {
+                    // 与前台分支同一纪律：permit 在 spawn 出的任务里排队等待，不在调度循环里
+                    // try_acquire。旧实现 try 失败时把 bg_batch 留在循环局部，下一轮继续往
+                    // 同一个 FuturesUnordered 里塞新请求——这些 future 在拿到 permit 前
+                    // 永远不被 poll，请求无应答、active_queries 只增不减，最终触顶
+                    // max-query-limit 把正常查询打成 REFUSED。
+                    let permits = background_concurrency.clone();
                     let mut batch = FuturesUnordered::new();
                     std::mem::swap(&mut batch, &mut bg_batch);
                     inner_join_set.spawn(async move {
+                        let permit = permits
+                            .acquire_owned()
+                            .await
+                            .expect("background semaphore closed");
                         let count = batch.len();
                         while (batch.next().await).is_some() {}
                         drop(permit);
@@ -966,8 +1006,8 @@ fn build_middleware(
 #[cfg(test)]
 mod tests {
     use super::{
-        INTERVAL_STATS_MAX_GAP_SECS, StatsSnapshot, compute_interval_avg_ms,
-        compute_interval_queries, should_refuse_query,
+        INTERVAL_STATS_MAX_GAP_SECS, STATS_HISTORY_CAP, StatsSnapshot, compute_interval_avg_ms,
+        compute_interval_queries, push_stats_snapshot, should_refuse_query,
     };
 
     /// 区间查询量：首个点无基线记 0；之后用累计值做差，计数回退也返回 0。
@@ -1027,32 +1067,28 @@ mod tests {
         );
     }
 
-    /// 快照环形上限 120 点：push 第 121 个时丢弃最早的点。
+    /// 快照环形上限 120 点：第 121 个点丢弃最早的点；同一秒重复采样只保留一个。
     #[test]
-    fn test_stats_snapshot_history_cap() {
-        let mut history: Vec<StatsSnapshot> = (0..120)
-            .map(|i| StatsSnapshot {
-                timestamp: i,
-                total_queries: i,
-                cache_hits: 0,
-                interval_queries: 0,
-                avg_query_time_ms: 0.0,
-                cache_miss_avg_query_time_ms: 0.0,
-            })
-            .collect();
-        assert_eq!(history.len(), 120);
-        history.push(StatsSnapshot {
-            timestamp: 120,
-            total_queries: 120,
+    fn test_stats_snapshot_history_cap_and_dedupe() {
+        let snapshot = |timestamp: u64| StatsSnapshot {
+            timestamp,
+            total_queries: timestamp,
             cache_hits: 0,
             interval_queries: 0,
             avg_query_time_ms: 0.0,
             cache_miss_avg_query_time_ms: 0.0,
-        });
-        if history.len() > 120 {
-            history.remove(0);
-        }
-        assert_eq!(history.len(), 120);
+        };
+
+        let mut history: Vec<StatsSnapshot> = (0..STATS_HISTORY_CAP as u64).map(snapshot).collect();
+        assert_eq!(history.len(), STATS_HISTORY_CAP);
+
+        // 同一秒重复采样：不新增点。
+        push_stats_snapshot(&mut history, snapshot(STATS_HISTORY_CAP as u64 - 1));
+        assert_eq!(history.len(), STATS_HISTORY_CAP);
+
+        // 新的一秒：追加并丢弃最早点。
+        push_stats_snapshot(&mut history, snapshot(120));
+        assert_eq!(history.len(), STATS_HISTORY_CAP);
         assert_eq!(history.first().unwrap().timestamp, 1);
         assert_eq!(history.last().unwrap().timestamp, 120);
     }

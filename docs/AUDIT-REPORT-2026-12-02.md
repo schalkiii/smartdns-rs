@@ -1,0 +1,168 @@
+# SmartDNS-rs 项目审计报告（2026-12-02）
+
+- 审计对象：`D:\workspace\samrtdns-rs`，`main` @ `5114720`，版本 `0.13.9`
+- 审计范围：`src/`、`tests/`、`webui/src/`、`.github/workflows/`、`docs/`、`AGENTS.md`、`TODO.md`
+- 说明：用户要求「审计后立即修复」，因此每条问题都带**本轮状态**；报告仍按「现状 → 问题 → 建议 → 优先级与并行性」组织，零背景的 Agent 可以直接照单开工。
+
+## 一、现状描述
+
+### 1.1 规模
+
+| 项目 | 数量 |
+| :--- | :--- |
+| Rust 源文件 | 167 个，32,870 行（`src/`） |
+| 集成测试文件 | 1 个（`tests/cache_prefetch_test.rs`） |
+| WebUI 源码 | 15 个文件（`webui/src/`），`webui/out/` 有 49 个入库构建产物 |
+| 文档 | `docs/` 9 份 Markdown + 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
+| CI 工作流 | `build.yml`、`nightly.yml`、`nightly-macos.yml`、`test.yml`、`perf.yml`、`web-ui.yml`、`version.yml`、`wfcleanup.yml` |
+| 测试基线 | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
+
+### 1.2 结构
+
+- 入口 `src/main.rs`：CLI（`run` / `service` / `test` 子命令），Linux 下先降权再 `app::serve`。
+- 调度与统计 `src/app.rs`：UDP/TCP 收包、前台/后台批次、`active_queries` 限流、统计快照与环形历史。
+- 中间件链（`build_middleware`，实际顺序）：
+  `force-no-cname → fail-packet → audit → cname → dns64 → addr →
+  dnsmasq → zone → hosts → nftset → ipset → cache → dualstack →
+  bogus → nameserver`。
+- 上游 `src/dns_client.rs`：多上游并发、按 `query_time` 取最快、熔断与半开探测。
+- 配置 `src/config/`：自研 nom parser，键集以 `parser/*.rs` 为准；
+  未知键会被静默当成空行（已在 AGENTS.md 记录）。
+- HTTP API `src/api/`：axum + utoipa，`stats`、`query_log`、
+  `domain_set`、`config`、`nameserver` 等。
+- 服务管理 `src/service/`：systemd / sysvinit（Linux）、
+  launchctl / brew（macOS）、Windows Service。
+
+### 1.3 质量水平
+
+- `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 本轮收尾时全绿。
+- 单元测试集中在各文件末尾；`src/app.rs`、`src/dns_conf.rs`、
+  `src/dns_mw_cache.rs`、`src/dnsmasq.rs` 覆盖较厚。
+- 文档与 C 版对齐做得细：`docs/port-gap-analysis.md` 逐条记录 114 条 C 指令的移植状态与启用写法。
+- 主要短板：网络/策略类路径（`dns_mw_ns.rs`）此前几乎没有单测；`tests/` 端到端回归只剩 1 个文件；WebUI 无测试框架。
+
+## 二、问题清单
+
+### 2.1 文档一致性
+
+| ID | 位置 | 问题 | 严重度 | 影响 | 本轮状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| D-1 | `TODO.md` | `log-console`、`audit-console` 未勾选，但解析、默认值与消费逻辑都已实现 | 低 | 后续维护者误判功能缺失 | 已修（勾选） |
+| D-2 | `docs/port-gap-analysis.md` | 未记录 Rust 版新增的统计指标（区间查询量、间隔耗时、后台采样） | 低 | 下轮审计可能重复登记为「缺口」 | 已修（新增 §23） |
+| D-3 | `AGENTS.md` | Release 章节仍写 15 个 target 同一矩阵、`optional: true` 兜底，与拆分后的 `build-macos` 不符 | 中 | 后续改动会按错误模型加 job，重复踩 cancelled 的坑 | 已修 |
+
+### 2.2 文档缺漏
+
+| ID | 位置 | 问题 | 严重度 | 影响 | 本轮状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| D-4 | `AGENTS.md` | CI 工具链 pin、macOS 隔离原因、`cleanliness` 合并未成文 | 中 | 新人/Agent 不知道为何不能回退到 `stable` | 已修（补两段说明） |
+| D-5 | `docs/` | 服务管理器支持范围（仅 systemd / sysvinit）没有文档 | 低 | 容器/Alpine 用户遇到「无服务管理器」不知如何处理 | 已修（错误信息 + 本报告） |
+
+### 2.3 架构优化点
+
+| ID | 位置 | 问题 | 严重度 | 影响 | 本轮状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| A-1 | `src/app.rs` | 前台/后台批次的提交逻辑各写一遍，后台那份此前还漏了 permit 排队 | 中 | 两处纪律容易再次分叉 | 已修（后台补齐，逻辑仍各一份；抽公共函数留作后续） |
+| A-2 | `src/dns_mw_audit.rs` | 每条查询固定构造 `DnsAuditRecord` + `QueryLogEntry`（5–7 次小分配）并抢一次全局 `Mutex`，即使审计落盘关闭 | 中 | 高 QPS 下的常数开销；但 Top 域名/Top 拦截统计依赖该数据 | 待办（改语义需产品决策，见建议 A-2） |
+
+### 2.4 代码写法
+
+| ID | 位置 | 问题 | 严重度 | 影响 | 本轮状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| C-1 | `src/app.rs` 后台批次 | `try_acquire_owned` 失败时批次留在调度循环，future 永不 poll | 高 | 请求无应答、`active_queries` 只增不减，最终触顶 `max-query-limit` 把正常查询打成 REFUSED | 已修 |
+| C-2 | `src/api/stats.rs` | `GET /api/stats` 内写快照，GET 带副作用 | 中 | 多客户端/重试污染时间轴；不开面板就没有曲线 | 已修（后台 10s 采样） |
+| C-3 | `dns_mw_audit.rs`、`api/{stats,query_log,domain_set}.rs` | `Mutex::lock().unwrap()`，一次写 panic 后所有后续查询 panic | 中 | 单点故障放大为全局不可用 | 已修（`into_inner` 容错） |
+| C-4 | `src/dns_mw_ns.rs` | `handle_strategy_result` 的 `unreachable!()` 是生产代码 panic 点 | 中 | 上游应答在过滤/别名展开后变化时进程崩溃 | 已修（退回第一个可用应答） |
+| C-5 | `src/service/linux/mod.rs`、`runit/mod.rs` | 无 systemd/init.d 时 `unimplemented!()`；`runit` 模块只有 `todo!()` 且从未接线 | 中 | 精简容器执行 `service install` 直接 backtrace | 已修（返回 `Unsupported`，删除死模块） |
+| C-6 | `Cargo.toml` | `--features disable_icmp_ping` 构建会报 `surge-ping` 未使用 | 低 | 只影响该 feature 组合，默认构建无告警 | 已知接受（feature 与依赖的固有张力） |
+
+### 2.5 测试覆盖率
+
+| ID | 位置 | 问题 | 严重度 | 影响 | 本轮状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| T-1 | `src/dns_mw_ns.rs` | 771 行、全项目最复杂的策略逻辑（FirstPing / FastestIp / FastestResponse / most_frequent_ip）只有 1 个联网 `#[ignore]` 测试 | 高 | 策略回归只能靠线上表现发现 | 已修（9 个纯函数单测） |
+| T-2 | `tests/stats_test.rs` | 影子实现：自定义 `StatsCounter` 不复用真实 crate，改坏真实现测试仍绿 | 中 | 虚假的安全感 | 已修（删除，真逻辑单测在 `app.rs`） |
+| T-3 | `webui/src/` | 无测试框架，组件与数据转换零覆盖 | 中 | 前端回归靠手点 | 待办（需先选型 vitest） |
+| T-4 | `src/service/` | 服务定义、安装项、命令拼装无单测 | 低 | 平台差异靠人工验证 | 待办 |
+| T-5 | `tests/` | 端到端链路（UDP 收包 → 缓存 → 假上游 → 应答）只有 cache prefetch 一个文件 | 中 | 调度/限流/中间件顺序缺回归 | 待办 |
+
+### 2.6 测试严谨性
+
+| ID | 位置 | 问题 | 严重度 | 影响 | 本轮状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| T-6 | 新增的 ns 单测 | 断言到具体 IP、查询名、查询类型与错误类别，不是只断言 `is_some()` | — | — | 符合要求 |
+| T-7 | `src/app.rs` 统计测试 | 已改为调用真实 `push_stats_snapshot`，不再复制实现 | — | — | 符合要求 |
+
+### 2.7 工程规范
+
+| ID | 位置 | 问题 | 严重度 | 影响 | 本轮状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| E-1 | `build.yml` / `nightly.yml` | darwin 与 Linux/Windows 同矩阵，macOS runner 排队拿不到时 job 被 **cancelled**；`continue-on-error` 只覆盖 failure，不覆盖 cancelled，整轮（含 release/docker）判失败 | 高 | 发版被随机拖红；历史 run `44299869754`、`44081165852`、`43416228190` | 已修（拆 `build-macos` + `nightly-macos.yml`） |
+| E-2 | `.github/actions/setup/action.yml` | 默认 Rust 版本是浮动的 `stable`；2026-11-09 升到 1.100 引入新 lint，`cleanliness` 三 job 同红（Test run `44086013978`） | 高 | 代码没改也可能突然红 | 已修（pin `1.100.0`） |
+| E-3 | `test.yml` | `cleanliness` 三个 matrix 条目在同一个 ubuntu 上跑完全相同的命令 | 低 | 三倍等待、三倍噪音 | 已修（合并为 1 个 job） |
+| E-4 | `perf.yml` | 硬编码 `rust_toolchain: stable`，artifact action 版本落后 | 低 | 与全局 pin 不一致 | 已修 |
+| E-5 | `justfile` | `cleanliness` 缺 `--all-targets`，弱于 AGENTS.md 宣称的硬门槛 | 中 | 测试代码的 clippy 问题漏到 CI | 已修 |
+| E-6 | `.github/workflows/*` | actions 未按 SHA 固定 | 低 | 供应链风险 | 已知接受（跟随上游 v4/v5 大版本） |
+
+## 三、改进建议
+
+### 3.1 已执行（本轮）
+
+| ID | 做法 | 涉及文件 | 验证方式 |
+| :--- | :--- | :--- | :--- |
+| C-1 | 后台批次改为在 spawn 的任务里 `acquire_owned().await`，permit 随任务释放 | `src/app.rs` | `cargo test`；人工核对 permit 生命周期 |
+| C-2 | `serve()` 启动固定 10s 采样任务；`push_stats_snapshot` 负责同秒去重与 120 点上限；GET 删除写调用 | `src/app.rs`、`src/api/stats.rs` | `test_stats_snapshot_history_cap_and_dedupe`；GET 连打两次对比历史长度 |
+| C-3 | 锁中毒统一改用 `PoisonError::into_inner` 取回内部值 | `dns_mw_audit.rs`、`api/{stats,query_log,domain_set}.rs` | `cargo test`；人为毒化锁后查询仍返回 |
+| C-4 | 选中 IP 不在应答时记 error 并返回第一个可用应答；无应答返回 `NoConnections` | `src/dns_mw_ns.rs` | 新增 9 个单测（含缺失 IP、空应答） |
+| C-5 | `create_service_definition` 返回 `io::Result`；无管理器返回 `Unsupported`；删除 `runit` | `src/service/linux/mod.rs`、`src/service/mod.rs`、`src/main.rs`、删除 `src/service/linux/runit/mod.rs` | `cargo check`（Windows）；Linux 容器手工执行 `service install` 看错误文本 |
+| T-1 | 为 `most_frequent_ip`、`handle_strategy_result` 补边界/异常用例 | `src/dns_mw_ns.rs` | `cargo test dns_mw_ns`：9 passed |
+| T-2 | 删除影子测试，保留 `app.rs` 内真实逻辑单测 | 删除 `tests/stats_test.rs` | 全量测试仍绿 |
+| E-1 | darwin 拆独立 job/workflow；`release`、`build-docker` 要求完整产物集 | `.github/workflows/{build,nightly,nightly-macos}.yml` | `python -c yaml.safe_load` 校验；`gh workflow view` |
+| E-2 | composite setup 默认 `rust_toolchain: 1.100.0` | `.github/actions/setup/action.yml` | 本地 `cargo +1.100.0 fmt/clippy` |
+| E-3/E-4/E-5 | 合并 cleanliness、去 stable pin、artifact v5、justfile 加 `--all-targets` | `test.yml`、`perf.yml`、`justfile` | YAML 校验 + 本地 `cargo clippy --all-targets` |
+| D-1..D-5 | 勾选 TODO、补 port-gap §23、补 AGENTS CI 说明与 job 表 | `TODO.md`、`docs/port-gap-analysis.md`、`AGENTS.md` | 通读比对代码 |
+
+### 3.2 待办（按优先级）
+
+| ID | 做法 | 涉及文件 | 验证方式 | 优先级 | 并行性 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| T-5 | 起一个 `tests/e2e_dns_test.rs`：本地 UDP 假上游 + 真实 `app::serve`，断言缓存命中、REFUSED 限流、中间件顺序 | `tests/e2e_dns_test.rs`、`src/app.rs`（仅暴露测试钩子） | `cargo test --test e2e_dns_test` | P1 | 可并行（写集不与 A-2 重叠） |
+| A-2 | 审计中间件惰性化：仅在 `audit-enable` 或 WebUI 查询日志启用时构造 `QueryLogEntry`；Top 统计改用计数器而非保存全量条目 | `src/dns_mw_audit.rs`、`src/api/query_log.rs`、`src/api/stats.rs` | 压测前后 QPS 对比；Top 域名结果与旧版一致 | P1 | 需串行（与 T-5 共用 `app.rs` 测试钩子） |
+| T-3 | WebUI 引入 vitest + testing-library，先覆盖 `api.ts` 与趋势图数据转换 | `webui/package.json`、`webui/src/**` | `npm test` 进 CI | P2 | 可并行 |
+| T-4 | 为 `initd`/`systemd` 的服务文件内容与 `Installer` 项做快照测试 | `src/service/linux/*/mod.rs` | `cargo test service` | P2 | 可并行 |
+| D-6 | 补 `docs/CI.md`：job 拓扑、pin 升级流程、nightly 失败排查 | `docs/CI.md`、`AGENTS.md` | 文档评审 | P3 | 可并行 |
+
+## 四、优先级与并行性
+
+- **P0（已完成）**：C-1、E-1、E-2、T-1、T-2。这五项分别对应「请求挂死」「发版随机红」「CI 随机红」「核心策略无测试」「假测试」。
+- **P1**：T-5（端到端回归）、A-2（审计中间件开销）。两者都碰 `src/app.rs` 的测试钩子，串行执行。
+- **P2**：T-3、T-4，写集互不重叠，可并行。
+- **P3**：D-6。
+
+`affected_files` 汇总（并行门禁输入）：
+
+- T-5：`tests/e2e_dns_test.rs`、`src/app.rs`
+- A-2：`src/dns_mw_audit.rs`、`src/api/query_log.rs`、`src/api/stats.rs`、`src/app.rs`
+- T-3：`webui/package.json`、`webui/src/api.ts`、`webui/src/components/*`
+- T-4：`src/service/linux/initd/mod.rs`、`src/service/linux/systemd/mod.rs`、`src/service/service_manager.rs`
+- D-6：`docs/CI.md`、`AGENTS.md`
+
+## 五、验证记录（本轮）
+
+```text
+cargo fmt --all -- --check                       exit 0
+cargo clippy --all-targets -- -D warnings        exit 0（零 warning）
+cargo test --features disable_icmp_ping          419 + 10 = 429 passed / 0 failed / 13 ignored
+python -c "yaml.safe_load(...)"                  8 个 workflow + composite action 全部通过
+```
+
+性能基线（Windows，改动前 release，`contrib/perf/run_perf_suite.py`，8s × 64 并发 × 3 次）：
+QPS 16.6k–20.6k，p50 2.0–2.7ms，成功率 100%。该客户端是 Python（GIL 限制），
+只能做冒烟，不能衡量服务端微优化；C 版 vs Rust 版同环境对照见 `artifacts/perf/`。
+
+## 六、遗留与需要拍板
+
+1. `bind-cert-key-pass` 仍只解析不解密（`docs/port-gap-analysis.md` §22.9），加密私钥需先手工解密。
+2. OpenRC / Procd 服务管理器未实现（`TODO.md`），当前只支持 systemd / sysvinit。
+3. A-2 会改变 WebUI 查询日志/Top 统计的数据来源，属于产品语义变更，需确认后再动。
+4. T-3 需要引入前端测试依赖（vitest），会增加 `webui` 的安装体积。

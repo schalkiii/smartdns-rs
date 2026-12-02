@@ -32,8 +32,16 @@ cfg_if! {
     }
 }
 
-pub fn service_manager() -> ServiceManager {
-    create_service_definition().into()
+pub fn service_manager() -> std::io::Result<ServiceManager> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        create_service_definition().map(ServiceManager::from)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        Ok(create_service_definition().into())
+    }
 }
 
 impl InstallerBuilder {

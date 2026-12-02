@@ -42,3 +42,6 @@ localhost.key
 .workbuddy/
 # CodeBuddy 会话记忆属于本机 IDE 产物，不入库（本地文件保留）
 .codebuddy/
+
+# 本地性能/审计产物（contrib/perf 默认输出目录）
+/artifacts/

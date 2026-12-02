@@ -63,7 +63,7 @@ async fn stats(State(state): State<Arc<ServeState>>) -> Json<DnsStats> {
     let cache_miss_queries = app.cache_miss_queries();
     let bg_avg_query_time_ms = app.bg_avg_query_time_ms();
 
-    app.add_stats_snapshot(cache_hits).await;
+    // 快照由 App 的后台定时器每 10s 采样一次；GET 只读，不再有写副作用。
     let history = app.stats_history().await;
 
     Json(DnsStats {
@@ -104,7 +104,7 @@ fn aggregate(
     ring: &Arc<Mutex<VecDeque<crate::dns_mw_audit::QueryLogEntry>>>,
     classify: impl Fn(&crate::dns_mw_audit::QueryLogEntry) -> Option<String>,
 ) -> Vec<NameCount> {
-    let q = ring.lock().unwrap();
+    let q = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut map: HashMap<String, (u64, f64)> = HashMap::new();
     for e in q.iter() {
         if let Some(key) = classify(e) {

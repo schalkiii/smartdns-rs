@@ -110,7 +110,7 @@ The functions that have been completed are not guaranteed to be completely
 
     archived log file mode
 
-  - [ ] `log-console`
+  - [x] `log-console`
 
      enable output log to console
 
@@ -136,7 +136,7 @@ The functions that have been completed are not guaranteed to be completely
 
     archived audit log file mode
 
-  - [ ] `audit-console`
+  - [x] `audit-console`
 
     enable output audit log to console
 

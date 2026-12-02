@@ -9,17 +9,23 @@ pub const CONF_DIR: &str = "/etc/smartdns";
 pub const CONF_PATH: &str = "/etc/smartdns/smartdns.conf";
 
 mod initd;
-mod runit;
 mod systemd;
 
 #[inline]
-pub fn create_service_definition() -> ServiceDefinition {
+pub fn create_service_definition() -> std::io::Result<ServiceDefinition> {
     if detect::is_systemd() {
-        systemd::create_service_definition()
+        Ok(systemd::create_service_definition())
     } else if detect::is_initd() {
-        initd::create_service_definition()
+        Ok(initd::create_service_definition())
     } else {
-        unimplemented!()
+        // 既没有 systemd 也没有 /etc/init.d（常见于精简容器、非主流 init）。
+        // 直接返回错误，让 `smartdns service install` 打印可读信息，
+        // 而不是在这里 panic 出一段 backtrace。
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no supported service manager found (systemd or sysvinit); \
+             configure smartdns-rs to start on boot manually",
+        ))
     }
 }
 

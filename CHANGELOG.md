@@ -5,6 +5,53 @@
 
 ## [Unreleased]
 
+### ci: 修复 macOS runner 抽风导致的整轮失败，CI 工具链改为固定版本
+
+- darwin 目标从 `build` 主矩阵拆成独立 job `build-macos`（`macos-15-intel`），
+  Nightly 拆出 `.github/workflows/nightly-macos.yml`。此前 runner 排队拿不到时
+  整个 run 变 cancelled，而 `continue-on-error` 只覆盖 failure、不覆盖 cancelled，
+  连带 release / docker 一起挂。
+- `release` 只在主矩阵与 macOS 都成功（或显式跳过 macOS）时发布；
+  `build-docker` 同样要求完整产物集，避免推出缺平台的版本。
+- composite setup 的默认 Rust 版本从浮动的 `stable` 固定为 `1.100.0`：
+  2026-11-09 stable 升到 1.100 引入的新 lint 曾让 cleanliness 三个 job 同时变红。
+- `cleanliness` 三个完全相同的 matrix 条目合并成一个 job；`justfile` 的
+  `cleanliness` 补 `--all-targets`，与 AGENTS.md 的硬门槛一致。
+
+### fix(scheduler): 后台批次查询在信号量排队，避免请求永久挂起
+
+- 后台 `bg_batch` 原先用 `try_acquire_owned`：拿不到 permit 时批次留在调度循环里，
+  其中的 future 永远不会被 poll，客户端等不到应答，`active_queries` 只增不减，
+  最终触顶 `max-query-limit` 把正常查询打成 REFUSED。现改为在 spawn 的任务里
+  `acquire_owned().await` 排队，与前台批次同一纪律。
+
+### fix(stats): 快照改为固定 10s 后台采样，`GET /api/stats` 变纯读
+
+- 后台每 10 秒采样一次，环形历史 120 点（约 20 分钟）；没人打开面板时趋势图
+  也持续有数据，不再依赖前端轮询触发。
+- `GET /api/stats` 删除写副作用，多客户端、重试和探针不会污染时间轴。
+
+### fix(api): 查询日志等共享锁中毒不再 panic
+
+- `dns_mw_audit`、`api::stats`、`api::query_log`、`api::domain_set` 的
+  `Mutex::lock().unwrap()` 改为 `unwrap_or_else(|poisoned| poisoned.into_inner())`：
+  一次写 panic 不再让后续所有查询和管理接口一起崩。
+
+### fix(service): 无 systemd / init.d 时返回错误而不是 panic
+
+- `smartdns service install` 在既没有 systemd 也没有 `/etc/init.d` 的环境
+  （精简容器、非主流 init）会走到 `unimplemented!()`。现在返回
+  `Unsupported` 错误并打印可读提示。
+- 删除从未接线的 `runit` 模块（里面只有 `todo!()`）。
+
+### test(ns): 补 nameserver 策略结果与 IP 频次单测
+
+- 新增 9 个用例覆盖 `most_frequent_ip`、`handle_strategy_result` 的
+  SelectedIp / Fallback / DirectResponse / Error 分支，包括「选中的 IP 不在应答里」
+  的容错路径（原实现此处 `unreachable!()` panic，现退回第一个可用应答）。
+- 删除 `tests/stats_test.rs`：它自带一份影子 `StatsCounter`，完全不复用真实实现，
+  改坏真代码测试仍然绿，属「跑通即通过」。
+
 ### fix(stats): 采样间隔过长时区间统计归零，消除假尖峰
 
 面板关闭期间无采样，重新打开时相邻快照可能相隔数小时；累计查询数做差会得到
