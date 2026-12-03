@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use crate::{
-    config::ServerOpts,
+    config::{DomainSetProvider, ServerOpts},
     dns::{DnsRequest, DnsResponse, SerialMessage},
     dns_client::DnsClient,
     dns_conf::RuntimeConfig,
@@ -458,6 +458,77 @@ pub struct AppState {
     guard: AppGuard,
 }
 
+/// 首个后台刷新延迟：等监听套接字和启动日志先就位。
+const DOMAIN_SET_REFRESH_START_DELAY: Duration = Duration::from_secs(5);
+/// HTTP 订阅未配置 interval 时的默认刷新周期。
+const DOMAIN_SET_REFRESH_DEFAULT_SECS: u64 = 86_400;
+/// 防止配置里写 0/极小值导致刷新风暴。
+const DOMAIN_SET_REFRESH_MIN_SECS: u64 = 300;
+
+fn domain_set_refresh_interval(cfg: &RuntimeConfig) -> Duration {
+    let secs = cfg
+        .domain_set_providers
+        .values()
+        .flatten()
+        .filter_map(|p| match p {
+            DomainSetProvider::Http(h) => Some(
+                h.interval
+                    .unwrap_or(DOMAIN_SET_REFRESH_DEFAULT_SECS as usize),
+            ),
+            DomainSetProvider::File(_) => None,
+        })
+        .min()
+        .unwrap_or(DOMAIN_SET_REFRESH_DEFAULT_SECS as usize);
+    Duration::from_secs(secs.max(DOMAIN_SET_REFRESH_MIN_SECS as usize) as u64)
+}
+
+/// 内置订阅刷新：监听器启动后才跑，先拉取 HTTP 订阅写缓存，再热重载规则。
+/// 启动路径只读缓存，所以系统 DNS 反过来依赖 smartdns 时也不会再死锁。
+fn spawn_domain_set_refresher(runtime: &tokio::runtime::Runtime, app: Arc<App>) {
+    runtime.spawn(async move {
+        tokio::time::sleep(DOMAIN_SET_REFRESH_START_DELAY).await;
+        loop {
+            let cfg = app.cfg().await;
+            let providers = cfg
+                .domain_set_providers
+                .values()
+                .flatten()
+                .filter_map(|p| match p {
+                    DomainSetProvider::Http(h) => Some(h.clone()),
+                    DomainSetProvider::File(_) => None,
+                })
+                .collect::<Vec<_>>();
+            let interval = domain_set_refresh_interval(&cfg);
+            drop(cfg);
+
+            let mut refreshed = 0usize;
+            for provider in providers {
+                let name = provider.name.clone();
+                match tokio::task::spawn_blocking(move || provider.refresh_cache()).await {
+                    Ok(Ok(count)) => {
+                        log::info!("domain-set {} refreshed: {} records", name, count);
+                        refreshed += 1;
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!("domain-set {} refresh failed: {err:#}", name);
+                    }
+                    Err(err) => {
+                        log::warn!("domain-set {} refresh task failed: {err}", name);
+                    }
+                }
+            }
+
+            if refreshed > 0
+                && let Err(err) = app.reload().await
+            {
+                log::warn!("domain-set reload failed: {err:#}");
+            }
+
+            tokio::time::sleep(interval).await;
+        }
+    });
+}
+
 pub fn serve(cfg: Arc<RuntimeConfig>) {
     let (mut incoming_request, app) = App::new(cfg.clone());
     let app = Arc::new(app);
@@ -493,6 +564,8 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
 
     runtime.block_on(app.init());
 
+    spawn_domain_set_refresher(&runtime, app.clone());
+
     {
         // 统计快照由后台定时采样，而不是由 GET /api/stats 顺带写入：
         // 1) GET 变成纯读，幂等语义成立，多客户端/重试不会污染时间轴；
@@ -520,7 +593,9 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
 
             const BATCH_SIZE: usize = 256;
 
-            let background_concurrency = Arc::new(Semaphore::new(4));
+            // 后台预取按“单条查询”限流，而不是按批放行；每批 256 条若整批并发，
+            // 瞬时最多 4×256 条查询会压向同一上游，触发 hickory 的 32 槽上限。
+            let background_concurrency = Arc::new(Semaphore::new(12));
             let foreground_concurrency = Arc::new(Semaphore::new(64));
             let mut bg_batch = FuturesUnordered::new();
             let mut requests = Vec::with_capacity(BATCH_SIZE);
@@ -565,11 +640,16 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
                     }
 
                     if server_opts.is_background {
-                        // 背景（预取）请求统一进入 bg_batch，由 background_concurrency(4) 限流。
+                        // 背景（预取）请求统一进入 bg_batch，由 background_concurrency 按单条查询限流。
                         // 早期实现曾在「空闲 30min」或队列满时丢弃背景请求，导致 sender
                         // 永久等待、active_queries 计数泄漏；现改为始终处理（让缓存保持新鲜，
                         // 且空闲期预取开销可忽略）。
+                        let permits = background_concurrency.clone();
                         bg_batch.push(async move {
+                            let _permit = permits
+                                .acquire_owned()
+                                .await
+                                .expect("background semaphore closed");
                             let start = Instant::now();
                             let (result, _from_cache) =
                                 process(handler, message, server_opts).await;
@@ -599,22 +679,13 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
                 }
 
                 if !bg_batch.is_empty() {
-                    // 与前台分支同一纪律：permit 在 spawn 出的任务里排队等待，不在调度循环里
-                    // try_acquire。旧实现 try 失败时把 bg_batch 留在循环局部，下一轮继续往
-                    // 同一个 FuturesUnordered 里塞新请求——这些 future 在拿到 permit 前
-                    // 永远不被 poll，请求无应答、active_queries 只增不减，最终触顶
-                    // max-query-limit 把正常查询打成 REFUSED。
-                    let permits = background_concurrency.clone();
+                    // 每条后台请求已在 future 内单独拿 permit；这里只负责把这一批跑完。
+                    // 不再按批持有 permit，否则一个 permit 会放行整批 256 条查询。
                     let mut batch = FuturesUnordered::new();
                     std::mem::swap(&mut batch, &mut bg_batch);
                     inner_join_set.spawn(async move {
-                        let permit = permits
-                            .acquire_owned()
-                            .await
-                            .expect("background semaphore closed");
                         let count = batch.len();
                         while (batch.next().await).is_some() {}
-                        drop(permit);
                         count
                     });
                 }
@@ -761,15 +832,29 @@ async fn process(
                                                 (res, false)
                                             }
                                             None => {
-                                                log::warn!(
-                                                    "[qid={}] {}failed: {} {} -> {}, {:?}",
-                                                    qid,
-                                                    if bg { "[bg] " } else { "" },
-                                                    qname,
-                                                    qtype,
-                                                    e,
-                                                    start.elapsed()
-                                                );
+                                                // NODATA 是正常应答；后台预取的 Busy 是过载噪音。
+                                                // 两者都不该按 WARN 刷屏，降级到 debug。
+                                                if e.is_no_records_found() || (bg && e.is_busy()) {
+                                                    log::debug!(
+                                                        "[qid={}] {}failed: {} {} -> {}, {:?}",
+                                                        qid,
+                                                        if bg { "[bg] " } else { "" },
+                                                        qname,
+                                                        qtype,
+                                                        e,
+                                                        start.elapsed()
+                                                    );
+                                                } else {
+                                                    log::warn!(
+                                                        "[qid={}] {}failed: {} {} -> {}, {:?}",
+                                                        qid,
+                                                        if bg { "[bg] " } else { "" },
+                                                        qname,
+                                                        qtype,
+                                                        e,
+                                                        start.elapsed()
+                                                    );
+                                                }
                                                 response_header
                                                     .set_response_code(ResponseCode::ServFail);
                                                 let mut res = DnsResponse::empty();

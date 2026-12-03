@@ -70,6 +70,21 @@ impl LookupError {
         false
     }
 
+    /// 上游多路复用器瞬时过载（`resource too busy`）。
+    #[inline]
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Proto(err) if matches!(err.kind(), ProtoErrorKind::Busy))
+    }
+
+    /// 上游明确返回 NODATA（`NoRecordsFound`），属于正常应答而非故障。
+    #[inline]
+    pub fn is_no_records_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Proto(err) if matches!(err.kind(), ProtoErrorKind::NoRecordsFound(_))
+        )
+    }
+
     pub fn as_soa(&self, query: &Query) -> Option<DnsResponse> {
         if let Self::Proto(err) = self
             && let ProtoErrorKind::NoRecordsFound(NoRecords {
@@ -133,6 +148,22 @@ mod tests {
     fn test_is_soa_false() {
         let err = LookupError::ResponseCode(ResponseCode::ServFail);
         assert!(!err.is_soa());
+    }
+
+    #[test]
+    fn test_is_busy() {
+        let err: LookupError = ProtoErrorKind::Busy.into();
+        assert!(err.is_busy());
+        assert!(!err.is_no_records_found());
+    }
+
+    #[test]
+    fn test_is_no_records_found() {
+        let name = Name::from_utf8("example.com").unwrap();
+        let query = Query::query(name, RecordType::A);
+        let err = LookupError::no_records_found(query, 300);
+        assert!(err.is_no_records_found());
+        assert!(!err.is_busy());
     }
 
     #[test]

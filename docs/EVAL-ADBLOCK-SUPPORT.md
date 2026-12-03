@@ -3,6 +3,11 @@
 > 评估目标：类似 AdGuard Home，支持直接订阅 adblock/AGH
   格式规则列表（`||domain^`、`@@||domain^`、`##cosmetic`、hosts 格式等），用于 DNS 层拦截。
 > 日期：2026-11-11
+>
+> 现状（2026-12-03）：本文方案已落地。当前行为与这份评估稿不同：
+> `address .../#` 返回 NXDOMAIN（不再返回 SOA 空应答，也不再把 0.0.0.0/:: 发给客户端）；
+> HTTP 订阅在启动阶段只读 `data/domain-sets/<name>.txt` 缓存，监听器起来后按
+> `interval` 后台刷新并热重载。历史设计保留，现役行为以 README / AGENTS.md / CHANGELOG 为准。
 
 ## 一、结论（先行）
 
@@ -12,7 +17,7 @@
 
 1. **基础设施全部就绪**：`domain-set -type list -url` 已支持 HTTP 订阅拉取（ureq 客户端、gzip
   解压）、`WildcardName`已支持`*.`/`+.example.com`子域通配语义（与 adblock`||domain^`
-  等价）、`address`规则已支持`#`（SOA 阻断）和 `-`（IGNORE 返回空）。
+  等价）、`address`规则已支持`#`（历史 SOA 阻断；现返回 NXDOMAIN）和 `-`（IGNORE 返回空）。
 
 2. **adblock 格式对 DNS 场景是个小子集**：AdGuard Home 数百条语法里，DNS 层只需要处理 3-4 种模式（见下）；其余（CSS
   选择器 `##`、scriptlet `$script` 等）属浏览器层过滤，DNS 层直接忽略即可——AdGuard Home 对 DNS 查询也只走
@@ -65,13 +70,14 @@ domain-set -type adblock -name my-adblock -url https://example.org/easylist.txt
 - `DomainSet`（实际是 `HashSet<WildcardName>`）需要携带例外集，或建一个平行结构 `AdblockSet { block:
   DomainSet, allow: DomainSet }`。
 
-- `DomainRule`的 address 动作由用户的`address /domain-set:adblock/` 规则指定（`#` SOA 或
-  `-`），复用现有 `DomainRuleMap`，无需新增动作。
+- `DomainRule` 的 address 动作由用户的
+  `address /domain-set:adblock/` 规则指定（`#` 历史为 SOA，现返回 NXDOMAIN；
+  或 `-`），复用现有 `DomainRuleMap`，无需新增动作。
 
 ### 3. 运行时（dns_conf.rs）
 
-- 启动时拉取与现在一致（一次性）；如需订阅自动更新，把已解析但未使用的 `interval` 字段接到一个后台 tokio
-  任务（该字段解析了但运行时未用，属顺手补全）。
+- 启动时只读 `data/domain-sets` 缓存，不发起 HTTP；监听器起来后由 `app.rs` 的
+  `spawn_domain_set_refresher` 按 `interval` 后台刷新并热重载（2026-12-03 已实现）。
 
 ### 4. 匹配路径（零改动或极小改动）
 
@@ -84,10 +90,10 @@ domain-set -type adblock -name my-adblock -url https://example.org/easylist.txt
 # 订阅 easylist（adblock 格式）
 domain-set -type adblock -name ads -url https://easylist-downloads.adblockplus.org/easylist.txt
 
-# 用 SOA 空应答拦截（返回 NXDOMAIN 语义）
-address /domain-set:ads/# -
+# 用 NXDOMAIN 拦截（推荐）
+address /domain-set:ads/#
 
-# 或返回 0.0.0.0（AGH 风格）
+# 0.0.0.0 规则也按拦截处理，同样返回 NXDOMAIN（不再把 0.0.0.0 发给客户端）
 address /domain-set:ads/0.0.0.0
 ```
 

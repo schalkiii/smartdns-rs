@@ -5,6 +5,19 @@
 
 ## [Unreleased]
 
+### fix(adblock): 拦截域名返回 NXDOMAIN，内置订阅刷新不再阻塞启动
+
+- `dns_mw_addr`：`#` 与 `0.0.0.0`/`::` 地址规则命中统一返回 NXDOMAIN 并标记
+  `blocked`；不再把 SOA 放进 answer（A/AAAA 查询会被编码成 0.0.0.0/::）。
+- `domain_set`：HTTP 订阅在启动阶段只读 `data/domain-sets/<name>.txt` 缓存，
+  缺失时返回空集、不发起网络请求；监听器起来后由 `app.rs` 的后台任务按最小
+  `interval` 刷新（默认 24h，下限 300s），每个 provider 重试 3 次，解析出非空
+  集合才覆盖缓存，成功后 `app.reload()` 热重载。
+- `app.rs`：后台预取改为每条查询单独限流（12 并发），`[bg]` 的 Busy 与 NODATA
+  日志降到 debug；`dns_client.rs` 等上游并发名额加了 deadline，避免无限排队。
+- 结果：启动不再因“smartdns 等 DNS、DNS 等 smartdns”卡 30 秒；测试
+  `cargo test --bin smartdns` 426 passed / 12 ignored。
+
 ### perf(udp): 收包改为多循环直发，吞吐较 C 版高约 90%
 
 - 旧实现在单个 `UdpStream` 任务里收包、再经 mpsc 通道统一发包，所有 UDP

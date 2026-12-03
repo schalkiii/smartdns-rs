@@ -384,6 +384,20 @@ PTR 解析在 `src/dnsmasq.rs::ptr_to_ip`：用 `Name::parse_arpa_name()` 处理
   type, timeout)`
 并发查询多上游，按 `query_time`取最快结果。具体用法直接看`dns_client.rs` 的现有调用点。
 
+### Domain-set 订阅与广告拦截（2026-12-03 起）
+
+`domain-set -type adblock -url ... -interval N` 的 HTTP provider 在
+`RuntimeConfig` 构建阶段**只读本地缓存** `data/domain-sets/<name>.txt`（相对进程
+工作目录）；缓存缺失返回空集，绝不能在启动路径发 HTTP——系统 DNS 可能反向依赖
+smartdns，会重新形成启动死锁。监听器起来 5 秒后，
+`app.rs::spawn_domain_set_refresher` 按所有 HTTP provider 中最小的 `interval`
+（默认 24h，下限 300s）后台刷新：每个 provider 重试 3 次，解析出非空集合才覆盖
+缓存，成功后 `app.reload()` 热重载。改这里时别把下载搬回 `RuntimeConfig::create`。
+
+`address /domain/#` 命中时返回 NXDOMAIN 并置 `ctx.blocked`；`0.0.0.0`/`::`
+地址规则也按拦截处理。不要再把 SOA 放进 answer 段——A/AAAA 查询会被编码成
+`0.0.0.0`/`::` 发给客户端。
+
 ### IPv6 PTR Conversion
 
 IPv6 PTR 需要 32 个逆序十六进制字符；`ptr_to_ip`直接复用 hickory 的`parse_arpa_name()`，

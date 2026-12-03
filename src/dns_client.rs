@@ -871,7 +871,24 @@ mod name_server {
             let deadline = tokio::time::Instant::now() + NS_LOOKUP_DEADLINE;
 
             loop {
-                let _permit = semaphore.acquire().await;
+                // 等并发名额也必须受总截止时间约束；否则上游卡住时，
+                // 后续查询会无限排队，出现分钟级“挂起”。
+                let _permit = match tokio::time::timeout_at(deadline, semaphore.acquire()).await {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        log::debug!("[ns] semaphore closed on {} {}", query_name, query_type);
+                        return Err(ProtoErrorKind::NoConnections.into());
+                    }
+                    Err(_) => {
+                        log::debug!(
+                            "[ns] acquire permit timed out after {}ms on {} {}",
+                            NS_LOOKUP_DEADLINE.as_millis(),
+                            query_name,
+                            query_type,
+                        );
+                        return Err(ProtoErrorKind::Timeout.into());
+                    }
+                };
                 // 应用层总超时：包裹底层 send，连 TCP/TLS/QUIC 的连接建立阶段也受约束。
                 // 上游不可达时单个查询最多挂 NS_QUERY_TIMEOUT，而不是分钟级。
                 let res = match tokio::time::timeout(NS_QUERY_TIMEOUT, {

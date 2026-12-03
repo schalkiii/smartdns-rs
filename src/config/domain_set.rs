@@ -2,9 +2,40 @@ use enum_dispatch::enum_dispatch;
 use std::{collections::HashSet, path::PathBuf, str::FromStr};
 use url::Url;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 use super::WildcardName;
+
+/// HTTP 订阅的本地缓存目录。启动时只读这里，不再等待网络；
+/// 后台刷新成功后写回，下一次启动即可立即命中。
+const CACHE_DIR: &str = "data/domain-sets";
+
+fn cache_file(name: &str) -> PathBuf {
+    let safe_name = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    PathBuf::from(CACHE_DIR).join(format!("{safe_name}.txt"))
+}
+
+fn read_cache(name: &str) -> Option<String> {
+    std::fs::read_to_string(cache_file(name)).ok()
+}
+
+fn write_cache(name: &str, text: &str) -> Result<()> {
+    let path = cache_file(name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, text)?;
+    Ok(())
+}
 
 #[enum_dispatch(IDomainSetProvider)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +163,65 @@ impl IDomainSetProvider for DomainSetFileProvider {
     }
 }
 
+impl DomainSetHttpProvider {
+    fn parse_block(&self, text: &str) -> HashSet<WildcardName> {
+        let mut domain_set = HashSet::new();
+        match self.content_type {
+            DomainSetContentType::List => read_to_domain_set(text, &mut domain_set),
+            DomainSetContentType::Adblock => read_to_domain_set_adblock(text, &mut domain_set),
+        }
+        domain_set
+    }
+
+    fn parse_allow(&self, text: &str) -> HashSet<WildcardName> {
+        match self.content_type {
+            DomainSetContentType::List => HashSet::new(),
+            DomainSetContentType::Adblock => {
+                let mut allow = HashSet::new();
+                read_adblock_allow_set(text, &mut allow);
+                allow
+            }
+        }
+    }
+
+    /// 主动拉取订阅并写入本地缓存。返回拦截规则数。
+    /// 只有解析出非空集合才覆盖旧缓存，避免把错误页/半截响应当成新列表。
+    /// 网络抖动时最多重试 3 次；全部失败则保留旧缓存。
+    pub fn refresh_cache(&self) -> Result<usize> {
+        let mut last_err = None;
+        for attempt in 1..=3 {
+            match self.try_refresh_cache() {
+                Ok(count) => return Ok(count),
+                Err(err) => {
+                    crate::log::debug!(
+                        "domain-set {} refresh attempt {} failed: {err:#}",
+                        self.name,
+                        attempt
+                    );
+                    last_err = Some(err);
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                    }
+                }
+            }
+        }
+        Err(last_err.expect("at least one refresh attempt"))
+    }
+
+    fn try_refresh_cache(&self) -> Result<usize> {
+        use crate::infra::http_client::{self, HttpResponse};
+
+        let res = http_client::get(self.url.to_string())?;
+        let text = res.text()?;
+        let domain_set = self.parse_block(&text);
+        if domain_set.is_empty() {
+            return Err(anyhow!("empty domain set: {}", self.name));
+        }
+        write_cache(&self.name, &text)?;
+        Ok(domain_set.len())
+    }
+}
+
 impl IDomainSetProvider for DomainSetHttpProvider {
     fn name(&self) -> &str {
         self.name.as_str()
@@ -142,31 +232,23 @@ impl IDomainSetProvider for DomainSetHttpProvider {
     }
 
     fn get_domain_set(&self) -> Result<HashSet<WildcardName>> {
-        use crate::infra::http_client::{self, HttpResponse};
-
-        let res = http_client::get(self.url.to_string())?;
-
-        let text = res.text()?;
-        let mut domain_set = HashSet::new();
-        match self.content_type {
-            DomainSetContentType::List => read_to_domain_set(&text, &mut domain_set),
-            DomainSetContentType::Adblock => read_to_domain_set_adblock(&text, &mut domain_set),
-        }
-        Ok(domain_set)
+        let Some(text) = read_cache(&self.name) else {
+            // 启动阶段绝不发起 HTTP：系统 DNS 可能反过来依赖 smartdns，
+            // 在这里等待网络会形成“smartdns 等 DNS、DNS 等 smartdns”的死锁。
+            crate::log::info!(
+                "domain-set {} cache missing, waiting for background refresh",
+                self.name
+            );
+            return Ok(HashSet::new());
+        };
+        Ok(self.parse_block(&text))
     }
 
     fn get_allow_domain_set(&self) -> Result<HashSet<WildcardName>> {
-        match self.content_type {
-            DomainSetContentType::List => Ok(Default::default()),
-            DomainSetContentType::Adblock => {
-                use crate::infra::http_client::{self, HttpResponse};
-                let res = http_client::get(self.url.to_string())?;
-                let text = res.text()?;
-                let mut allow = HashSet::new();
-                read_adblock_allow_set(&text, &mut allow);
-                Ok(allow)
-            }
-        }
+        let Some(text) = read_cache(&self.name) else {
+            return Ok(HashSet::new());
+        };
+        Ok(self.parse_allow(&text))
     }
 }
 
@@ -327,6 +409,18 @@ $third-party\n\
                 "baredomain-allow.com".parse().unwrap(),
             ]
             .into()
+        );
+    }
+
+    #[test]
+    fn test_cache_file_name_is_sanitized() {
+        assert_eq!(
+            cache_file("AWAvenue"),
+            PathBuf::from(CACHE_DIR).join("AWAvenue.txt")
+        );
+        assert_eq!(
+            cache_file("a/b:c"),
+            PathBuf::from(CACHE_DIR).join("a_b_c.txt")
         );
     }
 

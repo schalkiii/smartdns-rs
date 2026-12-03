@@ -2,7 +2,10 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use crate::dns::*;
-use crate::libdns::proto::rr::{RData, RecordType};
+use crate::libdns::proto::{
+    op::ResponseCode,
+    rr::{RData, RecordType},
+};
 use crate::middleware::*;
 
 use crate::libdns::resolver::TtlClip;
@@ -55,6 +58,13 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for AddressMiddle
         let query_type = req.query().query_type();
 
         if let Some((rdatas, blocked)) = handle_rule_addr(query_type, req.query().name(), ctx) {
+            // 拦截规则统一回 NXDOMAIN。旧实现把 SOA 放进 answer 段，
+            // A/AAAA 查询会被编码成 0.0.0.0/::，客户端拿这个地址去连必然失败。
+            if blocked {
+                ctx.blocked = true;
+                return Err(ResponseCode::NXDomain.into());
+            }
+
             let local_ttl = ctx.cfg().local_ttl();
 
             let query = req.query().original().clone();
@@ -70,9 +80,8 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for AddressMiddle
             );
 
             ctx.source = LookupFrom::Static;
-            // 仅 SOA 族 address 规则命中算拦截（adblock 语义）；
-            // force-SOA 全局策略与 IP 改写不计入拦截统计
-            ctx.blocked = blocked;
+            // force-SOA 全局策略与 IP 改写不是 adblock 拦截，不计入拦截统计
+            ctx.blocked = false;
             return Ok(lookup);
         }
 
@@ -146,8 +155,9 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for AddressMiddle
     }
 }
 
-/// 返回 (应答 rdata, 是否拦截)。拦截仅指 SOA 族 address 规则命中；
-/// force-SOA 与 IP 改写返回 false，避免污染 adblock 拦截统计。
+/// 返回 (应答 rdata, 是否拦截)。拦截包括 SOA 族 address 规则和
+/// 0.0.0.0/:: 地址规则；force-SOA 与普通 IP 改写返回 false，
+/// 避免污染 adblock 拦截统计。
 fn handle_rule_addr(
     query_type: RecordType,
     query_name: &Name,
@@ -202,6 +212,9 @@ fn handle_rule_addr(
                     match query_type {
                         A => {
                             if let Some(v4) = v4 {
+                                if v4.iter().all(|ip| ip.is_unspecified()) {
+                                    return Some((Vec::new(), true));
+                                }
                                 return Some((
                                     v4.iter().map(|ip| RData::A((*ip).into())).collect(),
                                     false,
@@ -210,6 +223,9 @@ fn handle_rule_addr(
                         }
                         AAAA => {
                             if let Some(v6) = v6 {
+                                if v6.iter().all(|ip| ip.is_unspecified()) {
+                                    return Some((Vec::new(), true));
+                                }
                                 return Some((
                                     v6.iter().map(|ip| RData::AAAA((*ip).into())).collect(),
                                     false,
@@ -217,6 +233,9 @@ fn handle_rule_addr(
                             }
 
                             if let Some(v4) = v4 {
+                                if v4.iter().all(|ip| ip.is_unspecified()) {
+                                    return Some((Vec::new(), true));
+                                }
                                 return Some((
                                     v4.iter()
                                         .map(|ip| RData::AAAA(ip.to_ipv6_mapped().into()))
@@ -287,12 +306,12 @@ mod tests {
             .with_aaaa_record("google.com", "2001:4860:4860::8888".parse().unwrap())
             .build(cfg);
 
-        assert!(matches!(
+        assert!(
             mock.lookup_rdata("google.com", RecordType::AAAA)
                 .await
-                .unwrap()[0],
-            RData::SOA(_)
-        ));
+                .unwrap_err()
+                .is_nx_domain()
+        );
         assert_eq!(
             mock.lookup_rdata("google.com", RecordType::A)
                 .await
@@ -816,10 +835,10 @@ mod tests {
         assert_eq!(records[1].ttl(), 600);
     }
 
-    /// 拦截标记只认 SOA 族 address 规则：force-SOA 全局策略与 IP 改写
-    /// 不是 adblock 拦截，计入会让拦截统计开箱即失真。
+    /// 拦截标记只认 SOA 族或 0.0.0.0/:: address 规则：force-SOA 全局策略与
+    /// 普通 IP 改写不是 adblock 拦截，计入会让拦截统计开箱即失真。
     #[test]
-    fn test_blocked_flag_only_for_soa_address_rules() {
+    fn test_blocked_flag_for_soa_and_unspecified_rules() {
         let name: Name = "example.com".parse().unwrap();
 
         let cfg = RuntimeConfig::builder()
@@ -848,7 +867,7 @@ mod tests {
         let ctx = DnsContext::new(&name, std::sync::Arc::new(cfg), Default::default());
         assert!(
             !handle_rule_addr(RecordType::A, &name, &ctx).unwrap().1,
-            "IP 改写不应计为拦截"
+            "普通 IP 改写不应计为拦截"
         );
 
         let cfg = RuntimeConfig::builder()
@@ -860,5 +879,14 @@ mod tests {
             handle_rule_addr(RecordType::A, &name, &ctx).unwrap().1,
             "SOA address 规则应计为拦截"
         );
+
+        let cfg = RuntimeConfig::builder()
+            .with("address /example.com/0.0.0.0,::")
+            .build()
+            .unwrap();
+        let ctx = DnsContext::new(&name, std::sync::Arc::new(cfg), Default::default());
+        let (rdatas, blocked) = handle_rule_addr(RecordType::A, &name, &ctx).unwrap();
+        assert!(rdatas.is_empty());
+        assert!(blocked, "0.0.0.0 地址规则应计为拦截");
     }
 }

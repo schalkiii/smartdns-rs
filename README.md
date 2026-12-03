@@ -363,6 +363,22 @@ server-h3 1.1.1.1
 server-quic unfiltered.adguard-dns.com
 ```
 
+`#` now returns NXDOMAIN (the SOA is no longer placed in the answer section and
+encoded as 0.0.0.0/::); `-` means ignore the rule and continue upstream.
+`address /domain/0.0.0.0` is also treated as a block and returns NXDOMAIN.
+
+To subscribe to an adblock list:
+
+```ini
+domain-set -type adblock -name ads -url https://example.org/easylist.txt -interval 3600
+address /domain-set:ads/#
+```
+
+HTTP subscriptions only read the local cache at `data/domain-sets/<name>.txt`
+during startup, so they never block startup. After the listeners are up, the
+smallest `-interval` drives a background refresh and hot reload; a failed
+refresh keeps the previous cache.
+
 For more advanced configurations, see the
 [C SmartDNS configuration guide](https://github.com/pymumu/smartdns/blob/doc/en/docs/configuration.md)
 and the [TODO list](https://github.com/schalkiii/smartdns-rs/blob/main/TODO.md)

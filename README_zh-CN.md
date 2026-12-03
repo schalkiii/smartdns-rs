@@ -280,6 +280,19 @@ server-h3 1.1.1.1
 server-quic unfiltered.adguard-dns.com
 ```
 
+`#` 现在返回 NXDOMAIN（不再把 SOA 放进应答区编码成 0.0.0.0/::）；`-` 表示忽略规则、继续问上游。
+`address /domain/0.0.0.0` 也按拦截处理，客户端收到 NXDOMAIN。
+
+需要订阅 adblock 列表时，可以这样写：
+
+```ini
+domain-set -type adblock -name ads -url https://example.org/easylist.txt -interval 3600
+address /domain-set:ads/#
+```
+
+HTTP 订阅在启动阶段只读 `data/domain-sets/<name>.txt` 本地缓存，不会阻塞启动；
+监听器起来后按最小的 `-interval` 在后台刷新并热重载，失败保留旧缓存。
+
 更多高级配置请参考
 [这里](https://github.com/pymumu/smartdns/blob/doc/en/docs/configuration.md) ，并参考
 [TODO](https://github.com/schalkiii/smartdns-rs/blob/main/TODO.md) 查看功能覆盖情况。
