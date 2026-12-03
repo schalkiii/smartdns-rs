@@ -1,5 +1,9 @@
 # AUDIT REPORT — 2026-10-25
 
+> **历史快照（2026-12-04 标注）**：本报告是当时基线的只读审计，里面的
+> 「待办」「当前」都不再代表现状；现役结论以
+> `docs/AUDIT-REPORT-2026-12-02.md` 与 `docs/README.md` 为准。
+
 对象：`smartdns-rs`（Rust 移植版，基线 `v0.13.5`/`8dd30c6`）对 `pymumu/smartdns`（C
   原版，`dfc9ef4`）。
 方法：XERJ 双侧索引（`--prefix sdrs`/`--prefix smartdns-c`）+ 直接读两侧源码 + 机械扫描（panic 标记、

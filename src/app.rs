@@ -606,6 +606,11 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
                     continue;
                 }
 
+                // 先把空闲期已经完成的任务回收掉，再计入新请求。否则循环阻塞在
+                // recv_many 时完成的任务仍占着 active_queries，下一批请求会看到
+                // 虚高的并发数，在 max-query-limit 较小时被误判为超限。
+                let reaped = reap_tasks(&mut inner_join_set);
+                app.active_queries.fetch_sub(reaped, Ordering::Relaxed);
                 app.active_queries.fetch_add(count, Ordering::Relaxed);
                 let foreground = requests
                     .iter()

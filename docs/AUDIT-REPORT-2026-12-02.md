@@ -11,11 +11,12 @@
 | 项目 | 数量 |
 | :--- | :--- |
 | Rust 源文件 | 167 个，32,870 行（`src/`） |
-| 集成测试文件 | 1 个（`tests/cache_prefetch_test.rs`） |
+| 集成测试文件 | 1 个（`tests/e2e_dns_test.rs`；审计时的影子测试已删除） |
 | WebUI 源码 | 15 个文件（`webui/src/`），`webui/out/` 有 49 个入库构建产物 |
-| 文档 | `docs/` 9 份 Markdown + 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
+| 文档 | `docs/` 12 份 Markdown（2026-12-04）+ 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
 | CI 工作流 | `build.yml`、`nightly.yml`、`nightly-macos.yml`、`test.yml`、`perf.yml`、`web-ui.yml`、`version.yml`、`wfcleanup.yml` |
-| 测试基线 | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
+| 测试基线（审计时） | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
+| 测试基线（当前） | 426 + 2 e2e passed / 12 ignored（2026-12-04，见 `TEST-MATRIX.md`） |
 
 ### 1.2 结构
 
@@ -85,7 +86,7 @@
 | T-2 | `tests/stats_test.rs`、`tests/cache_prefetch_test.rs` | 影子实现：自定义 `StatsCounter` / `PrefetchConfig`+`ExponentialBackoff`+`PrefetchRateLimiter`，不复用真实 crate（后者在 `src/` 里根本没有对应类型），改坏真实现测试仍绿 | 中 | 虚假的安全感 | 已修（两个文件都删除；真实逻辑单测在 `app.rs`，prefetch 堆键另有 3 个单测） |
 | T-3 | `webui/src/` | 无测试框架，组件与数据转换零覆盖 | 中 | 前端回归靠手点 | 另立专项（需先选型 vitest，本轮不动前端） |
 | T-4 | `src/service/` | 服务定义、安装项、命令拼装无单测 | 低 | 平台差异靠人工验证 | 已知接受（Linux 专属代码需真机/容器验证；Windows 上无法编译覆盖） |
-| T-5 | `tests/` | 端到端链路（UDP 收包 → 缓存 → 假上游 → 应答）无测试文件 | 中 | 调度/限流/中间件顺序缺回归 | 部分修复（新增 `src/server/udp.rs` 真实 UDP 收发单测；app 级 e2e 仍待办） |
+| T-5 | `tests/` | 端到端链路（UDP 收包 → 缓存 → 假上游 → 应答）无测试文件 | 中 | 调度/限流/中间件顺序缺回归 | 已修（`tests/e2e_dns_test.rs`，2026-12-04） |
 | T-8 | `wire::connection_provider_tests` | 信号量并发用例直接抢进程级全局许可，并行用例会短暂占用，`try_acquire` 随机失败 | 中 | 推送/CI 随机红（2026-12-02 实际踩到） | 已修（改用独立实例验证同一并发上限） |
 
 ### 2.6 测试严谨性
@@ -119,6 +120,7 @@
 | C-5 | `create_service_definition` 返回 `io::Result`；无管理器返回 `Unsupported`；删除 `runit` | `src/service/linux/mod.rs`、`src/service/mod.rs`、`src/main.rs`、删除 `src/service/linux/runit/mod.rs` | `cargo check`（Windows）；Linux 容器手工执行 `service install` 看错误文本 |
 | T-1 | 为 `most_frequent_ip`、`handle_strategy_result` 补边界/异常用例 | `src/dns_mw_ns.rs` | `cargo test dns_mw_ns`：9 passed |
 | T-2 | 删除影子测试，保留 `app.rs` 内真实逻辑单测；prefetch 堆键补 3 个单测 | 删除 `tests/stats_test.rs`、`tests/cache_prefetch_test.rs`；`src/dns_mw_cache.rs` | 全量测试仍绿 |
+| T-5 | 新增真实进程级 e2e：`smartdns run` 子进程 + 假 UDP 上游，覆盖缓存命中、`address` 拦截不访问上游、`max-query-limit` 回 REFUSED；顺带修复空闲期 `active_queries` 不归还 | `tests/e2e_dns_test.rs`、`src/app.rs` | `cargo test --test e2e_dns_test`；连跑 3 次通过 |
 | A-3 | UDP 改为多个接收循环，处理完直接 `send_to`，去掉单点 `UdpStream` 通道 | `src/server/udp.rs` | 新增真实 UDP 收发单测；dnsperf 对照见 `docs/PARITY-AND-PERF-2026-12-02.md` |
 | A-2 | 无审计消费者时跳过 `DnsAuditRecord`，直接填查询日志条目 | `src/dns_mw_audit.rs` | 全量测试；dnsperf 压测 |
 | T-8 | 信号量用例改用独立实例，构造逻辑抽 `new_socket_create_semaphore()` | `src/libdns/custom/connection_provider.rs`、`connection_provider_tests.rs` | 全量测试连跑；推送前门禁通过 |
@@ -131,7 +133,6 @@
 
 | ID | 做法 | 涉及文件 | 验证方式 | 优先级 | 并行性 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| T-5 | 起一个 `tests/e2e_dns_test.rs`：本地 UDP 假上游 + 真实 `app::serve`，断言缓存命中、REFUSED 限流、中间件顺序（UDP 收发本身已有 `src/server/udp.rs` 单测） | `tests/e2e_dns_test.rs`、`src/app.rs`（仅暴露测试钩子） | `cargo test --test e2e_dns_test` | P1 | 可并行 |
 | A-2 | 查询日志惰性化：仅在 WebUI 查询日志被访问时收集；Top 统计改用计数器而非保存全量条目 | `src/dns_mw_audit.rs`、`src/api/query_log.rs`、`src/api/stats.rs` | 压测前后 QPS 对比；Top 域名结果与旧版一致 | P2（剩余部分需产品决策） | 串行 |
 | T-3 | WebUI 引入 vitest + testing-library，先覆盖 `api.ts` 与趋势图数据转换 | `webui/package.json`、`webui/src/**` | `npm test` 进 CI | P2 | 可并行 |
 | T-4 | 为 `initd`/`systemd` 的服务文件内容与 `Installer` 项做快照测试 | `src/service/linux/*/mod.rs` | `cargo test service` | P2 | 可并行 |
@@ -142,13 +143,12 @@
 - **P0（已完成）**：C-1、E-1、E-2、T-1、T-2、A-3。分别对应
   「请求挂死」「发版随机红」「CI 随机红」「核心策略无测试」「假测试」
   「UDP 单点吞吐」。
-- **P1**：T-5（app 级端到端回归）。
+- **P1（已完成）**：T-5（app 级端到端回归，见 §3.1）。
 - **P2**：T-3、T-4、A-2 剩余部分，写集互不重叠，可并行。
 - **P3**：D-6。
 
 `affected_files` 汇总（并行门禁输入）：
 
-- T-5：`tests/e2e_dns_test.rs`、`src/app.rs`
 - A-2：`src/dns_mw_audit.rs`、`src/api/query_log.rs`、`src/api/stats.rs`、`src/app.rs`
 - T-3：`webui/package.json`、`webui/src/api.ts`、`webui/src/components/*`
 - T-4：`src/service/linux/initd/mod.rs`、`src/service/linux/systemd/mod.rs`、`src/service/service_manager.rs`
@@ -182,3 +182,12 @@ Windows 的 `contrib/perf/run_perf_suite.py` 用 Python 客户端，单机上限
 2. OpenRC / Procd 服务管理器未实现（`TODO.md`），当前只支持 systemd / sysvinit。
 3. A-2 的剩余部分（查询日志惰性收集）会改变 WebUI「打开面板就能看到最近查询」的语义，属于产品决策，需确认后再动。
 4. T-3 需要引入前端测试依赖（vitest），会增加 `webui` 的安装体积，另立专项。
+
+## 七、后续进展（2026-12-04）
+
+- T-5 已完成：新增 `tests/e2e_dns_test.rs`，启动真实 `smartdns run` 子进程和
+  假 UDP 上游，覆盖缓存命中、`address` 拦截不访问上游、`max-query-limit`
+  回 REFUSED。
+- 该用例顺带暴露并修复：调度循环阻塞在 `recv_many` 时，上一批已完成的请求
+  不会归还 `active_queries`，低上限下下一批请求会被误拒。现在收到新批次后
+  先回收已完成任务，再计入本批请求。

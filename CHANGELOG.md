@@ -3,7 +3,19 @@
 本文件记录 smartdns-rs 的变更历史。格式遵循
 [Conventional Commits](https://www.conventionalcommits.org/) 。
 
+> 这是历史记录，不是当前配置说明。运行行为以 `AGENTS.md`、`README*` 和
+> `docs/` 的现役文档为准；旧版本段落里的目标矩阵、CI 机制等只代表当时状态。
+
 ## [Unreleased]
+
+### fix(scheduler): 空闲期完成的请求及时归还 active_queries
+
+- 调度循环阻塞在 `recv_many` 时不会执行 `reap_tasks`，上一批已完成的任务仍
+  占着 `active_queries`；下一批请求到达时会被误判为超限，在
+  `max-query-limit` 较小时直接回 REFUSED。
+- 现在收到新批次后先回收已完成任务、扣减 `active_queries`，再计入本批请求。
+- 新增 `tests/e2e_dns_test.rs`：启动真实 `smartdns run` 子进程和假 UDP 上游，
+  覆盖缓存命中、`address` 拦截不访问上游、`max-query-limit` 回 REFUSED。
 
 ### fix(adblock): 拦截域名返回 NXDOMAIN，内置订阅刷新不再阻塞启动
 

@@ -160,7 +160,8 @@ SmartDNS，支持编译到 Windows、MacOS、Linux 以及 Android 的 Termux 环
 
 **目前仍在开发中，请勿用于生产环境，欢迎试用并提供反馈。**
 
-请参考 [TODO](https://github.com/schalkiii/smartdns-rs/blob/main/TODO.md) 查看功能覆盖情况。
+指令覆盖情况见 [docs/port-gap-analysis.md](docs/port-gap-analysis.md)，
+未完成缺口见 [TODO.md](https://github.com/schalkiii/smartdns-rs/blob/main/TODO.md)。
 
 ## 安装
 
@@ -294,8 +295,9 @@ HTTP 订阅在启动阶段只读 `data/domain-sets/<name>.txt` 本地缓存，�
 监听器起来后按最小的 `-interval` 在后台刷新并热重载，失败保留旧缓存。
 
 更多高级配置请参考
-[这里](https://github.com/pymumu/smartdns/blob/doc/en/docs/configuration.md) ，并参考
-[TODO](https://github.com/schalkiii/smartdns-rs/blob/main/TODO.md) 查看功能覆盖情况。
+[这里](https://github.com/pymumu/smartdns/blob/doc/en/docs/configuration.md) 。
+指令覆盖情况见 [docs/port-gap-analysis.md](docs/port-gap-analysis.md)，
+未完成缺口见 [TODO.md](https://github.com/schalkiii/smartdns-rs/blob/main/TODO.md)。
 
 ## 内置 `dig` 诊断
 

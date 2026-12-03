@@ -230,8 +230,9 @@ compatible with its configuration.
 welcome to try and provide feedback.**
 
 Please refer to
-[TODO](https://github.com/schalkiii/smartdns-rs/blob/main/TODO.md) for the
-function coverage
+[docs/port-gap-analysis.md](docs/port-gap-analysis.md) for directive coverage,
+and [TODO.md](https://github.com/schalkiii/smartdns-rs/blob/main/TODO.md) for
+open gaps.
 
 ## Installing
 
@@ -380,9 +381,10 @@ smallest `-interval` drives a background refresh and hot reload; a failed
 refresh keeps the previous cache.
 
 For more advanced configurations, see the
-[C SmartDNS configuration guide](https://github.com/pymumu/smartdns/blob/doc/en/docs/configuration.md)
-and the [TODO list](https://github.com/schalkiii/smartdns-rs/blob/main/TODO.md)
-for feature coverage.
+[C SmartDNS configuration guide](https://github.com/pymumu/smartdns/blob/doc/en/docs/configuration.md).
+Directive coverage is tracked in
+[docs/port-gap-analysis.md](docs/port-gap-analysis.md); open gaps are in
+[TODO.md](https://github.com/schalkiii/smartdns-rs/blob/main/TODO.md).
 
 ## Built-in diagnostics via `dig`
 

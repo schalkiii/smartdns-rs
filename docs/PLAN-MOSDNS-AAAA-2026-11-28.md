@@ -1,5 +1,9 @@
 # MosDNS AAAA 超时优化计划（待审阅，未执行）
 
+> **历史归档（2026-12-04 标注）**：本计划未执行，现役配置已移除
+> `force-aaaa-soa`，上游也已改为 MosDNS + UDP/TCP/DoH 组合；不要按本文
+> 去改路由器。当前配置与验证基线见
+> `docs/DNS-TROUBLESHOOTING-PLAYBOOK.md`。
 > 日期：2026-11-28
 > 状态：**计划阶段** — 路由器配置未做任何改动。
 > 依据：`openwrt-router-ops` 技能方法论 + 本机 smartdns 运行日志实测。

@@ -1,6 +1,7 @@
 # Rust 移植版 vs C 原版：功能缺口评审
 
-评审对象：`pymumu/smartdns`（C，`dfc9ef4`）vs 本仓库 `smartdns-rs`（基线 v0.13.5）。
+评审对象：`pymumu/smartdns`（C，`dfc9ef4`）vs 本仓库 `smartdns-rs`
+（初版基线 v0.13.5；2026-12-04 复核到 v0.13.9）。
 检索方式：XERJ 本地索引（`--prefix smartdns-c` / `--prefix sdrs`）+ 逐文件读源码。
 
 复现：
