@@ -1306,6 +1306,139 @@ mod tests {
     use std::net::IpAddr;
     use std::str::FromStr;
 
+    use crate::libdns::proto::{op::MessageType, rr::RData};
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::net::UdpSocket;
+    use tokio::task::JoinHandle;
+
+    /// 启动只回答 `requests` 次的本地 UDP DNS 服务，返回地址与任务句柄。
+    /// 用真实 UDP 往返覆盖 NameServer 的建连、超时和统计路径，不依赖外网。
+    async fn spawn_udp_dns_server(
+        response_code: ResponseCode,
+        delay: Duration,
+        answer: Ipv4Addr,
+        requests: usize,
+    ) -> (SocketAddr, JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            for _ in 0..requests {
+                let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                let request = Message::from_vec(&buf[..len]).unwrap();
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+
+                let mut response =
+                    Message::new(request.id(), MessageType::Response, request.op_code());
+                response.set_response_code(response_code);
+                response.set_recursion_desired(request.recursion_desired());
+                response.set_recursion_available(true);
+                for query in request.queries() {
+                    response.add_query(query.clone());
+                    if response_code == ResponseCode::NoError {
+                        response.add_answer(Record::from_rdata(
+                            query.name().clone(),
+                            60,
+                            RData::A(answer.into()),
+                        ));
+                    }
+                }
+                let _ = socket.send_to(&response.to_vec().unwrap(), peer).await;
+            }
+        });
+        (addr, handle)
+    }
+
+    fn local_name_server(addr: SocketAddr) -> Arc<NameServer> {
+        let info = NameServerInfo::from(DnsUrl::from_str(&format!("udp://{addr}")).unwrap());
+        Arc::new(NameServer::new(info, None, None, None, None).unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_local_udp_nameserver_success_and_stats() {
+        let answer = Ipv4Addr::new(192, 0, 2, 1);
+        let (addr, server) =
+            spawn_udp_dns_server(ResponseCode::NoError, Duration::ZERO, answer, 1).await;
+        let ns = local_name_server(addr);
+
+        let response = ns.lookup("example.com.", RecordType::A).await.unwrap();
+        assert_eq!(
+            response.ip_addrs(),
+            vec![IpAddr::V4(answer)],
+            "local UDP answer should be decoded"
+        );
+        assert_eq!(ns.query_count(), 1);
+        assert_eq!(ns.success_count(), 1);
+        assert_eq!(ns.failure_count(), 0);
+        assert!(ns.avg_time_ms() < NS_QUERY_TIMEOUT.as_millis() as f64);
+        assert!(!ns.is_failing());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_local_udp_servfail_opens_circuit_breaker() {
+        let (addr, server) = spawn_udp_dns_server(
+            ResponseCode::ServFail,
+            Duration::ZERO,
+            Ipv4Addr::UNSPECIFIED,
+            NS_FAIL_THRESHOLD as usize,
+        )
+        .await;
+        let ns = local_name_server(addr);
+
+        for _ in 0..NS_FAIL_THRESHOLD {
+            let result = ns.lookup("example.com.", RecordType::A).await;
+            assert!(
+                result.is_err(),
+                "SERVFAIL without records is surfaced as an upstream error"
+            );
+        }
+        assert_eq!(ns.failure_count(), NS_FAIL_THRESHOLD as u64);
+        assert_eq!(ns.success_count(), 0);
+        assert!(ns.is_failing(), "consecutive SERVFAIL should open breaker");
+
+        // 熔断后不再发 UDP 请求，直接返回 NoConnections。
+        let skipped = ns.lookup("example.com.", RecordType::A).await;
+        assert!(skipped.is_err(), "cooldown lookup should fail fast");
+        assert_eq!(ns.query_count(), NS_FAIL_THRESHOLD as u64);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_group_returns_first_non_empty_answer() {
+        let fast_answer = Ipv4Addr::new(192, 0, 2, 10);
+        let slow_answer = Ipv4Addr::new(192, 0, 2, 20);
+        let (fast, fast_server) =
+            spawn_udp_dns_server(ResponseCode::NoError, Duration::ZERO, fast_answer, 1).await;
+        let (slow, slow_server) = spawn_udp_dns_server(
+            ResponseCode::NoError,
+            Duration::from_millis(150),
+            slow_answer,
+            1,
+        )
+        .await;
+
+        let group = NameServerGroup {
+            resolver_opts: Arc::new(ResolverOpts::default()),
+            servers: vec![local_name_server(fast), local_name_server(slow)],
+        };
+        let response = group.lookup("example.com.", RecordType::A).await.unwrap();
+        assert_eq!(
+            response.ip_addrs(),
+            vec![IpAddr::V4(fast_answer)],
+            "group should return the first non-empty answer"
+        );
+
+        fast_server.await.unwrap();
+        slow_server.await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires Internet access; run with --ignored"]
     async fn test_with_default() {

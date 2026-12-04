@@ -16,8 +16,8 @@
 | 文档 | `docs/` 13 份 Markdown（2026-12-04）+ 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
 | CI 工作流 | `build.yml`、`nightly.yml`、`nightly-macos.yml`、`test.yml`、`perf.yml`、`web-ui.yml`、`version.yml`、`wfcleanup.yml` |
 | 测试基线（审计时） | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
-| 测试基线（当前） | 458 个非 e2e：446 passed / 12 ignored + 3 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
-| 覆盖率（当前） | Regions 68.37% / Functions 68.83% / Lines 70.24%（WSL `cargo llvm-cov --workspace`，2026-12-04） |
+| 测试基线（当前） | 461 个非 e2e：449 passed / 12 ignored + 3 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
+| 覆盖率（当前） | Regions 69.20% / Functions 70.03% / Lines 71.08%（WSL `cargo llvm-cov --workspace`，2026-12-04） |
 | WebUI 单测（当前） | 22 个通过（`npm test`，node:test；format/chart/api/dashboard-forms） |
 
 ### 1.2 结构
@@ -235,7 +235,7 @@ Windows 的 `contrib/perf/run_perf_suite.py` 用 Python 客户端，单机上限
 | 文档缺漏 | 新增进程内 API router 用例后，在 `TEST-MATRIX.md`、`AGENTS.md`、`CHANGELOG.md` 补了用途与覆盖率口径；未发现新的关键缺口。 |
 | 架构优化点 | 直接测试需要构造 `App`，最初把 `App::new` 提到 `pub(crate)`，扩大了生产可见性；已改为 `#[cfg(test)] App::new_for_test` 包装，生产签名保持不变。 |
 | 代码写法 | 新增测试只使用临时目录和 `Drop` 清理，无生产代码改动；未发现重复实现或隐藏 panic。 |
-| 测试覆盖率 | 新增 `src/api/mod.rs` 进程内 router 用例后，WSL llvm-cov：Regions 68.37%、Functions 68.83%、Lines 70.24%（此前 62.59/60.74/63.62）。API 模块从大量 0% 提升到 59%–100%。剩余低点仍是 `dns_client.rs` 34.70%、`app.rs` 43.38%、`server/mod.rs` 28.57%、`dns_mw_ns.rs` 25.53%、`resolver.rs` 37.54%。 |
+| 测试覆盖率 | 新增 `src/api/mod.rs` 进程内 router 用例后，WSL llvm-cov：Regions 69.20%、Functions 70.03%、Lines 71.08%（此前 62.59/60.74/63.62）。API 模块从大量 0% 提升到 59%–100%；随后补 `dns_client.rs` 的本地 UDP 成功、SERVFAIL 熔断、组内最快应答三例，`dns_client.rs` 行覆盖从 34.70% 升到 52.72%。剩余低点仍是 `app.rs` 43.57%、`server/mod.rs` 28.57%、`dns_mw_ns.rs` 25.53%、`resolver.rs` 37.54%。 |
 | 测试严谨性 | 用例断言 HTTP 状态、JSON 条目内容、重复 address 返回 400、file provider 改名后仍列出、删除后列表为空，不是只断言 200。 |
 | 工程规范 | `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、Windows 全量测试、WSL 全量测试和 markdownlint 均通过；未新增运行时依赖，只加 `tower` 的 `util` dev-feature。 |
 
