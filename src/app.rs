@@ -546,24 +546,45 @@ fn spawn_domain_set_refresher(runtime: &tokio::runtime::Runtime, app: Arc<App>) 
 
             // 并发拉取：一条 3 MB 订阅串行下载会拖住其它订阅的规则生效。
             // 每个 provider 的到期时间仍由 next_due 独立计算，并发不改变调度语义。
-            let refresh_tasks = due.into_iter().map(|provider| {
+            // 首个成功项立即 reload，慢订阅/超时项不再把已就绪的规则一起拖住；
+            // 整批结束后若还有后到的成功项，再补一次 reload。
+            use futures::{StreamExt, stream::FuturesUnordered};
+
+            let mut tasks = FuturesUnordered::new();
+            for provider in due {
                 let name = provider.name.clone();
                 let provider_interval = domain_set_provider_interval(&provider);
                 let cache_dir = cache_dir.clone();
-                async move {
+                tasks.push(async move {
                     let result =
                         tokio::task::spawn_blocking(move || provider.refresh_cache(&cache_dir))
                             .await;
                     (name, provider_interval, result)
-                }
-            });
+                });
+            }
 
-            let mut successful = Vec::new();
-            for (name, provider_interval, result) in refresh_tasks.join_all().await {
+            let mut successful: Vec<(String, Duration)> = Vec::new();
+            let mut first_reload_done = false;
+            let mut reload_failed = false;
+            while let Some((name, provider_interval, result)) = tasks.next().await {
                 match result {
                     Ok(Ok(count)) => {
                         log::info!("domain-set {} refreshed: {} records", name, count);
-                        successful.push((name, provider_interval));
+                        successful.push((name.clone(), provider_interval));
+                        if !first_reload_done {
+                            first_reload_done = true;
+                            let reload_at = Instant::now();
+                            match app.reload().await {
+                                Ok(_) => {
+                                    next_due.insert(name, reload_at + provider_interval);
+                                }
+                                Err(err) => {
+                                    log::warn!("domain-set reload failed: {err:#}");
+                                    reload_failed = true;
+                                    next_due.insert(name, reload_at + Duration::from_secs(5));
+                                }
+                            }
+                        }
                     }
                     Ok(Err(err)) => {
                         log::warn!("domain-set {} refresh failed: {err:#}", name);
@@ -586,22 +607,27 @@ fn spawn_domain_set_refresher(runtime: &tokio::runtime::Runtime, app: Arc<App>) 
                 }
             }
 
-            // 刷新成功不等于新规则生效：只有 reload 成功才推进下一次到期时间。
-            // reload 失败时 5 秒后重试刷新，避免“缓存已换、运行时仍是旧规则”长期卡住。
-            let mut reload_failed = false;
-            if !successful.is_empty() {
-                let reload_at = Instant::now();
-                match app.reload().await {
-                    Ok(_) => {
-                        for (name, provider_interval) in successful {
-                            next_due.insert(name, reload_at + provider_interval);
-                        }
+            // 首次 reload 已覆盖第一项；后到的成功项需要再 reload 才能生效。
+            // 首次 reload 失败时不再反复重建，统一 5 秒后重试刷新。
+            if successful.len() > 1 {
+                if reload_failed {
+                    for (name, _) in successful.iter().skip(1) {
+                        next_due.insert(name.clone(), Instant::now() + Duration::from_secs(5));
                     }
-                    Err(err) => {
-                        log::warn!("domain-set reload failed: {err:#}");
-                        reload_failed = true;
-                        for (name, _) in successful {
-                            next_due.insert(name, reload_at + Duration::from_secs(5));
+                } else {
+                    let reload_at = Instant::now();
+                    match app.reload().await {
+                        Ok(_) => {
+                            for (name, provider_interval) in successful.iter().skip(1) {
+                                next_due.insert(name.clone(), reload_at + *provider_interval);
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!("domain-set reload failed: {err:#}");
+                            reload_failed = true;
+                            for (name, _) in successful.iter().skip(1) {
+                                next_due.insert(name.clone(), reload_at + Duration::from_secs(5));
+                            }
                         }
                     }
                 }

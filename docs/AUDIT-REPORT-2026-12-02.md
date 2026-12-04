@@ -247,8 +247,9 @@ Windows 的 `contrib/perf/run_perf_suite.py` 用 Python 客户端，单机上限
 PR #4 合并后 `main` CI（Test、Performance、WebUI Build）全部通过，release
 已部署并完成 API/DNS/adblock live verify。部署观察到一个新的低严重度问题：
 多个 HTTP 订阅同时到期时是串行下载，3 MB 的 `GOODBYEADS` 会把 977 条的
-`AWAvenue` 规则生效时间拖后约 80 秒。已改为并发拉取到期订阅，仍只在全部
-完成后 reload 一次，避免反复重建中间件链。
+`AWAvenue` 规则生效时间拖后约 80 秒。PR #5 先改为并发拉取；PR #7 的 live
+verify 又发现整批等待才 reload 仍会被最慢项拖住，已改为首个成功项立即
+reload，见 §十一。
 
 七维结论：
 
@@ -275,3 +276,16 @@ Regions ≥ 70% / Functions ≥ 70% / Lines ≥ 71% 写成 golden 交付门槛�
 
 已修正并加断言：默认查询的 `AD`/`CD` 都应为 `false`。其余六个维度未发现
 新的高/中严重度问题；`api/serve_dns.rs` 行覆盖保持 83.96% 以上。
+
+## 十一、复查记录（2026-12-04，PR #7）
+
+PR #5 部署后 live verify 发现：`AWAvenue` 缓存 13:21:22 已写好，但
+`GOODBYEADS` 直到 13:22:47 超时失败后才触发 reload，已就绪的 977 条规则
+实际晚生效约 85 秒。根因是 `join_all` 要等所有任务结束才进入 reload。
+
+改为 `FuturesUnordered` 逐项处理：首个成功项立即 reload，后到的成功项在批末
+补一次 reload；失败项仍按自身 `interval`（上限 300 秒）重试。这样慢订阅或
+超时项只影响自己，不再拖住其它订阅的规则生效。失败重试和 reload 失败 5 秒
+重试的语义不变。
+
+其余六个维度未发现新的高/中严重度问题；本次改动不改变测试计数和覆盖率。

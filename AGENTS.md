@@ -396,9 +396,9 @@ PTR 解析在 `src/dnsmasq.rs::ptr_to_ip`：用 `Name::parse_arpa_name()` 处理
 smartdns，会重新形成启动死锁。监听器起来 5 秒后，
 `app.rs::spawn_domain_set_refresher` 按所有 HTTP provider 中最小的 `interval`
 （默认 24h，下限 300s）后台刷新：每个 provider 重试 3 次，解析出非空集合才覆盖
-缓存，成功后 `app.reload()` 热重载。到期的 provider 用 `join_all` 并发下载，
-避免一条大订阅串行拖住其它订阅的规则生效；但仍在整批完成后只 reload 一次。
-改这里时别把下载搬回 `RuntimeConfig::create`。
+缓存，成功后 `app.reload()` 热重载。到期的 provider 用 `FuturesUnordered` 并发下载，
+首个成功项立即 reload，后到的成功项在批末补一次 reload，避免慢订阅或超时项把
+已就绪的规则一起拖住；改这里时别把下载搬回 `RuntimeConfig::create`。
 
 `address /domain/#` 命中时返回 NXDOMAIN 并置 `ctx.blocked`；`0.0.0.0`/`::`
 地址规则也按拦截处理。不要再把 SOA 放进 answer 段——A/AAAA 查询会被编码成
