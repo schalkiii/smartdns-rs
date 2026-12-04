@@ -211,6 +211,10 @@ mod tests {
     use std::{net::SocketAddr, path::PathBuf};
     use tower::ServiceExt;
 
+    /// 并行测试各自建临时目录；只靠时间戳在 Windows 的 100ns 粒度下可能撞名，
+    /// 撞名后一个用例的 Drop 会把另一个用例的配置目录删掉。
+    static TEST_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     struct TestApi {
         dir: PathBuf,
         app: App,
@@ -223,8 +227,11 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or_default();
-            let dir = std::env::temp_dir()
-                .join(format!("smartdns-api-test-{}-{nanos}", std::process::id()));
+            let seq = TEST_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "smartdns-api-test-{}-{nanos}-{seq}",
+                std::process::id()
+            ));
             std::fs::create_dir_all(&dir).unwrap();
             let conf = dir.join("smartdns.conf");
             std::fs::write(&conf, "server 127.0.0.1:9\ncache-size 16\n").unwrap();
