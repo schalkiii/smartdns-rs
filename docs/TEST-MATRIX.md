@@ -7,7 +7,7 @@
 
 | 项 | 当前值 |
 | :--- | :--- |
-| 分支 | `main` @ `8a87344`（PR #12 统计归一化合并后；PR #13 仅文档收尾） |
+| 分支 | `main` @ `266c796`（PR #14 IPv4 映射地址归并合并后；PR #15 仅文档收尾） |
 | 全量命令 | `cargo test --workspace` |
 | 结果 | 472 个非 e2e 用例：460 passed / 12 ignored；另 3 个 e2e 全通过（2026-12-04） |
 | Linux 交叉验证 | WSL Ubuntu + Rust 1.100.0：`cargo llvm-cov --workspace` 全量通过（含新增 API 用例） |

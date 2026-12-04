@@ -377,3 +377,23 @@ smartdns 的应答。`doubleclick.net` 不在两份订阅的精确规则里，UD
 PR #12 所有 checks 通过，squash merge 为 `8a87344`。非 e2e 用例从 469 增至
 472（460 passed / 12 ignored），3 个 e2e 全通过。PR #13 只同步本报告与
 `TEST-MATRIX.md`，不改二进制。
+
+部署后 live verify 又发现同一台机器会以 `127.0.0.1` 和 `::ffff:127.0.0.1`
+两条出现在客户端排行里。PR #14 在 `client_key()` 里调用 `to_canonical()`，
+把 IPv4 映射的 IPv6 归并到 IPv4，并补了 `[::ffff:127.0.0.1]:port` 的断言；
+所有 checks 通过，squash merge 为 `266c796`。
+
+最终 release 从 `266c796` 构建（4m38s），部署到
+`C:\CommonTools\smartdns-x86_64-pc-windows-msvc`，部署前备份
+`smartdns.exe.bak-20261204-before-266c796`，当前进程 PID 104972，version
+marker 为 `Commit: 266c796+local`，二进制 SHA256
+`C89066C7C21D4C651D592F3DAE0A71D2C727B5DF7DC2EA1A74020E139D101D51`。
+
+复验结果：
+
+- `/api/version` 返回 `0.13.9`，`/api/system/status` 正常，`/api/domain-sets`
+  仍有 2 个订阅。
+- DoH 与原始 UDP 查询 `8le8le.com` 都返回 NXDOMAIN，`ancount=0`。
+- 连续 3 次被拦截查询后，`/api/adblock/stats` 只返回一个域名
+  `8le8le.com`（count 3）和一个客户端 `127.0.0.1`（count 3），确认根点与
+  IPv4 映射地址都已归并。
