@@ -198,16 +198,22 @@ impl<T> From<Vec<T>> for DataListPayload<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{app::App, dns_conf::RuntimeConfig, server::DnsHandle};
-    use axum::{
-        body::{Body, to_bytes},
-        http::{Method, Request, StatusCode},
+    use crate::{
+        app::App,
+        dns_conf::RuntimeConfig,
+        server::{DnsHandle, refused_response},
     };
-    use std::path::PathBuf;
+    use axum::{
+        body::{Body, Bytes, to_bytes},
+        extract::ConnectInfo,
+        http::{HeaderMap, Method, Request, StatusCode, header},
+    };
+    use std::{net::SocketAddr, path::PathBuf};
     use tower::ServiceExt;
 
     struct TestApi {
         dir: PathBuf,
+        app: App,
         router: axum::Router<()>,
     }
 
@@ -224,13 +230,33 @@ mod tests {
             std::fs::write(&conf, "server 127.0.0.1:9\ncache-size 16\n").unwrap();
 
             let cfg = RuntimeConfig::load(None, Some(&conf));
-            let (_incoming, dns_handle) = DnsHandle::new();
+            let (mut incoming, dns_handle) = DnsHandle::new();
+            // DoH 路由需要一个真实应答者，否则请求会一直等在 oneshot 上。
+            tokio::spawn(async move {
+                while let Some((message, _opts, tx)) = incoming.recv().await {
+                    let _ = tx.send(refused_response(message));
+                }
+            });
             let (_rx, app) = App::new_for_test(cfg);
-            let state = Arc::new(ServeState { app, dns_handle });
+            let state = Arc::new(ServeState {
+                app: app.clone(),
+                dns_handle,
+            });
             Self {
                 dir,
+                app,
                 router: routes().with_state(state),
             }
+        }
+
+        async fn send(&self, request: Request<Body>) -> (StatusCode, HeaderMap, Bytes) {
+            let response = self.router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            (status, headers, bytes)
         }
 
         async fn request(
@@ -243,15 +269,12 @@ mod tests {
                 .method(method)
                 .uri(path)
                 .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
                 .body(body.map_or_else(Body::empty, |body| {
                     Body::from(serde_json::to_vec(&body).unwrap())
                 }))
                 .unwrap();
-            let response = self.router.clone().oneshot(request).await.unwrap();
-            let status = response.status();
-            let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
-                .await
-                .unwrap();
+            let (status, _headers, bytes) = self.send(request).await;
             (status, String::from_utf8(bytes.to_vec()).unwrap())
         }
 
@@ -391,5 +414,152 @@ mod tests {
 
         let (status, _) = api.request(Method::POST, "/api/config/reload", None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_doh_json_wire_and_invalid_name() {
+        use crate::libdns::proto::{
+            op::{Message, Query},
+            rr::RecordType,
+        };
+
+        let api = TestApi::new();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 40000));
+
+        // JSON 查询：Cloudflare 风格参数，应答者返回 REFUSED，但问题段应保留。
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/dns-query?name=example.com&type=A")
+            .extension(ConnectInfo(addr))
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, body) = api.send(request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], 5, "REFUSED should be reported: {json}");
+        assert!(
+            json["Question"][0]["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("example.com")),
+            "question section lost: {json}"
+        );
+
+        // wire 格式：Accept 与 body 都是 application/dns-message。
+        let mut query = Message::query();
+        query.add_query(Query::query("example.com.".parse().unwrap(), RecordType::A));
+        let wire = query.to_vec().unwrap();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/dns-query")
+            .header(header::ACCEPT, "application/dns-message")
+            .header(header::CONTENT_TYPE, "application/dns-message")
+            .extension(ConnectInfo(addr))
+            .body(Body::from(wire))
+            .unwrap();
+        let (status, headers, body) = api.send(request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/dns-message");
+        assert!(!body.is_empty(), "wire response should not be empty");
+
+        // 非法域名要落到 500，而不是 panic 或空应答。
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/dns-query?name=bad..name")
+            .extension(ConnectInfo(addr))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _headers, body) = api.send(request).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            String::from_utf8_lossy(&body).contains("error"),
+            "error body missing: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_log_filters_and_paginates() {
+        let api = TestApi::new();
+        let entry = |domain: &str, client: &str, qtype: &str| crate::dns_mw_audit::QueryLogEntry {
+            time: chrono::Local::now(),
+            client: client.to_string(),
+            domain: domain.to_string(),
+            query_type: qtype.to_string(),
+            elapsed_ms: 1.0,
+            result: "success".to_string(),
+            speed_ms: None,
+            source: "Cache".to_string(),
+            blocked: false,
+        };
+        {
+            let ring = api.app.query_log();
+            let mut ring = ring.lock().unwrap();
+            ring.push_back(entry("ads.example.com", "192.0.2.1", "A"));
+            ring.push_back(entry("news.example.com", "192.0.2.2", "AAAA"));
+            ring.push_back(entry("ads.other.com", "198.51.100.1", "A"));
+        }
+
+        let (status, body) = api
+            .get("/api/query-log?domain=ADS&client=192.0.2&qtype=a&limit=1&offset=0")
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["total"], 1, "filters should match one entry: {json}");
+        assert_eq!(json["data"].as_array().map(Vec::len), Some(1));
+        assert_eq!(json["data"][0]["domain"], "ads.example.com");
+
+        let (status, body) = api.get("/api/query-log?limit=0&offset=99").await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["total"], 3);
+        assert_eq!(json["data"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[tokio::test]
+    async fn test_dashboard_serves_embedded_assets_and_fallback() {
+        let api = TestApi::new();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 40000));
+
+        let (status, headers, body) = api
+            .send(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/dashboard")
+                    .extension(ConnectInfo(addr))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html");
+        assert!(!body.is_empty(), "dashboard page should not be empty");
+
+        // 未知静态路径回退到 dashboard.html，交给前端路由处理。
+        let (status, headers, _) = api
+            .send(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/dashboard/does-not-exist.js")
+                    .extension(ConnectInfo(addr))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html");
+
+        let (status, headers, _) = api
+            .send(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/dashboard/")
+                    .extension(ConnectInfo(addr))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(headers[header::LOCATION], "/dashboard");
     }
 }
