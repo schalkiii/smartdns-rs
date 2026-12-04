@@ -8,6 +8,14 @@
 
 ## [Unreleased]
 
+### test(service): 补 Linux 服务模板快照
+
+- systemd unit 与三份 initd 脚本新增 3 个跨平台静态快照用例，锁定
+  `/usr/sbin/smartdns`、`/var/run/smartdns.pid`、systemd 的
+  `ExecStart`/`WantedBy` 以及 Debian/OpenWrt/others 各自的启动入口。
+- 本机是 Windows，Linux 专属模块不参与编译；这些用例让模板内容在本地也能
+  被门禁检查，命令拼装仍由 Linux CI 编译验证。
+
 ### docs(ci): 补工作流拓扑与排查手册
 
 - 新增 `docs/CI.md`：记录 Test/WebUI/Performance/Nightly/Version/Build 的触发

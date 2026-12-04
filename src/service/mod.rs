@@ -57,3 +57,60 @@ impl InstallerBuilder {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    const SYSTEMD_UNIT: &str =
+        include_str!("linux/systemd/files/lib/systemd/system/smartdns-rs.service");
+    const DEBIAN_INITD: &str = include_str!("linux/initd/debian/files/etc/init.d/smartdns-rs");
+    const OPENWRT_INITD: &str = include_str!("linux/initd/openwrt/files/etc/init.d/smartdns-rs");
+    const OTHER_INITD: &str = include_str!("linux/initd/others/files/smartdns-rs");
+
+    #[test]
+    fn test_systemd_unit_has_expected_service_definition() {
+        assert!(SYSTEMD_UNIT.contains("[Unit]"));
+        assert!(SYSTEMD_UNIT.contains("[Service]"));
+        assert!(SYSTEMD_UNIT.contains("[Install]"));
+        assert!(SYSTEMD_UNIT.contains("ExecStart=/usr/sbin/smartdns run -p /var/run/smartdns.pid"));
+        assert!(SYSTEMD_UNIT.contains("WantedBy=multi-user.target"));
+        assert!(SYSTEMD_UNIT.contains("Alias=smartdns-rs.service"));
+    }
+
+    #[test]
+    fn test_initd_scripts_point_to_installed_binary() {
+        for (name, script) in [
+            ("debian", DEBIAN_INITD),
+            ("openwrt", OPENWRT_INITD),
+            ("others", OTHER_INITD),
+        ] {
+            assert!(
+                script.contains("/usr/sbin/smartdns"),
+                "{name} init script must use the installed binary path"
+            );
+            assert!(
+                script.contains("/var/run/smartdns.pid"),
+                "{name} init script must use the shared pid file"
+            );
+        }
+    }
+
+    #[test]
+    fn test_initd_scripts_have_distro_specific_entrypoints() {
+        assert_eq!(DEBIAN_INITD.lines().next(), Some("#!/bin/sh"));
+        assert!(DEBIAN_INITD.contains("start-stop-daemon"));
+        assert!(DEBIAN_INITD.contains("EXTRA_OPTS=\"run -c /etc/smartdns/smartdns.conf\""));
+
+        assert_eq!(
+            OPENWRT_INITD.lines().next(),
+            Some("#!/bin/sh /etc/rc.common")
+        );
+        assert!(OPENWRT_INITD.contains("USE_PROCD=1"));
+        assert!(OPENWRT_INITD.contains(
+            "procd_set_param command /usr/sbin/smartdns run -c $SMARTDNS_CONF -p $SERVICE_PID_FILE"
+        ));
+
+        assert_eq!(OTHER_INITD.lines().next(), Some("#!/bin/sh"));
+        assert!(OTHER_INITD.contains("SMARTDNS=/usr/sbin/smartdns"));
+        assert!(OTHER_INITD.contains("$SMARTDNS \"$SMART_DNS_OPTS\""));
+    }
+}
