@@ -438,7 +438,8 @@ just test PTR
 - `src/dns_mw_dnsmasq.rs`：中间件链路集成用例
 - `tests/`：跨模块集成测试；样例数据在 `tests/test_data/`
 - `tests/e2e_dns_test.rs`：启动真实 `smartdns run` + 假 UDP 上游，覆盖缓存命中、
-  `address` 拦截和 `max-query-limit`；改 `app.rs` 调度/限流后必跑。
+  `address` 拦截和 `max-query-limit`；另起 `bind-http` 监听器验证 WebUI API
+  路由、状态注入和查询日志/统计联动。改 `app.rs` 调度/限流或 `src/api` 路由后必跑。
 
 断言要校验实际内容（主机名、IP、端口），不要只写 `assert!(x.is_some())`；成功与错误路径都覆盖。
 

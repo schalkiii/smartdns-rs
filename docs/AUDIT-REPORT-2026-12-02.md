@@ -16,7 +16,7 @@
 | 文档 | `docs/` 13 份 Markdown（2026-12-04）+ 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
 | CI 工作流 | `build.yml`、`nightly.yml`、`nightly-macos.yml`、`test.yml`、`perf.yml`、`web-ui.yml`、`version.yml`、`wfcleanup.yml` |
 | 测试基线（审计时） | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
-| 测试基线（当前） | 457 个非 e2e：445 passed / 12 ignored + 2 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
+| 测试基线（当前） | 457 个非 e2e：445 passed / 12 ignored + 3 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
 | WebUI 单测（当前） | 22 个通过（`npm test`，node:test；format/chart/api/dashboard-forms） |
 
 ### 1.2 结构

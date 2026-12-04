@@ -9,7 +9,7 @@
 | :--- | :--- |
 | 分支 | `main`（`cc01dc5` 起） |
 | 全量命令 | `cargo test --workspace` |
-| 结果 | 457 个非 e2e 用例：445 passed / 12 ignored；另 2 个 e2e 全通过（2026-12-04） |
+| 结果 | 457 个非 e2e 用例：445 passed / 12 ignored；另 3 个 e2e 全通过（2026-12-04） |
 | Linux 交叉验证 | WSL Ubuntu + Rust 1.100.0：`cargo check --bin smartdns`、`cargo clippy --all-targets -- -D warnings`、`cargo test --workspace` 全通过；432 passed / 12 ignored + 2 e2e（平台专属用例数量不同） |
 | WebUI 单测 | 22 例通过（`npm test`，node:test；`format.ts`、`chart.ts`、`api.ts`、`dashboard-forms.ts`） |
 | 门禁 | `cargo fmt --check`、`cargo clippy --all-targets`、markdownlint |
@@ -26,7 +26,8 @@
 ## 当前重点
 
 - e2e 覆盖缓存命中、`address` 拦截不访问上游、`max-query-limit` 返回
-  REFUSED；同时回归空闲期 `active_queries` 归还。
+  REFUSED；同时回归空闲期 `active_queries` 归还。真实进程另起 `bind-http`
+  监听器，验证主要 WebUI API 路由、查询日志和统计联动。
 - 调度、限流、缓存、domain-set 改动后至少跑
   `cargo test --test e2e_dns_test`，再跑全量。
 
