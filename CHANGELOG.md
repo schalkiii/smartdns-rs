@@ -8,6 +8,16 @@
 
 ## [Unreleased]
 
+### test(api): 覆盖配置编辑与上游协议标签
+
+- 新增 `/api/config/options` 更新、别名规范化和四类非法值用例，覆盖
+  “先校验后落盘”的失败路径；新增 `/api/config/lines` 的 add/update/delete
+  与未知家族、跨家族键、缺索引、越界索引用例。
+- 新增上游协议标签和平均耗时用例，覆盖 UDP/TCP/System/DHCP/DoT/DoH/DoQ/DoH3。
+- 非 e2e 用例 469 个（457 passed / 12 ignored）；WSL llvm-cov 为
+  Regions 70.85% / Functions 71.31% / Lines 72.81%，`api/config.rs` 行覆盖
+  71.69% → 95.36%，`api/nameserver.rs` 61.73% → 83.48%。
+
 ### test(api): 临时配置目录加进程内序号
 
 - 并行 API 用例的临时目录原来只用 pid + 100ns 时间戳，同一 tick 创建的两个

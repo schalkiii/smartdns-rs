@@ -7,11 +7,11 @@
 
 | 项 | 当前值 |
 | :--- | :--- |
-| 分支 | `main` @ `988ef4c`；当前 PR #8 后续文档分支 `docs/pr8-audit` |
+| 分支 | `main` @ `988ef4c`；当前 PR #10 分支 `test/api-config-coverage` |
 | 全量命令 | `cargo test --workspace` |
-| 结果 | 464 个非 e2e 用例：452 passed / 12 ignored；另 3 个 e2e 全通过（2026-12-04） |
+| 结果 | 469 个非 e2e 用例：457 passed / 12 ignored；另 3 个 e2e 全通过（2026-12-04） |
 | Linux 交叉验证 | WSL Ubuntu + Rust 1.100.0：`cargo llvm-cov --workspace` 全量通过（含新增 API 用例） |
-| 覆盖率 | WSL `cargo llvm-cov --workspace`：Regions 70.02% / Functions 70.82% / Lines 71.94%（2026-12-04） |
+| 覆盖率 | WSL `cargo llvm-cov --workspace`：Regions 70.85% / Functions 71.31% / Lines 72.81%（2026-12-04） |
 | WebUI 单测 | 22 例通过（`npm test`，node:test；`format.ts`、`chart.ts`、`api.ts`、`dashboard-forms.ts`） |
 | 门禁 | `cargo fmt --check`、`cargo clippy --all-targets`、markdownlint |
 
@@ -50,8 +50,8 @@
 
 ## 覆盖率缺口（2026-12-04）
 
-总量：WSL `cargo llvm-cov --workspace --summary-only`，Regions 70.02% /
-Functions 70.82% / Lines 71.94%（20971 行中 5885 行未覆盖）。
+总量：WSL `cargo llvm-cov --workspace --show-missing-lines`，Regions 70.85% /
+Functions 71.31% / Lines 72.81%（21258 行中 5781 行未覆盖）。
 
 | 模块 | 行覆盖 | 未覆盖行 | 主要缺口 / 下一步 |
 | :--- | ---: | ---: | :--- |
@@ -60,10 +60,11 @@ Functions 70.82% / Lines 71.94%（20971 行中 5885 行未覆盖）。
 | `server/mod.rs` | 32.26% | 147 | 监听器启动/关闭、协议组合和错误分支未覆盖；UDP/TCP 数据面已在 `server/{udp,tcp}.rs` 与 e2e 覆盖 |
 | `dns_mw_ns.rs` | 25.53% | 350 | 策略选择主路径仍依赖联网 `#[ignore]`；缺 `FastestResponse`/`FirstPing`/`most_frequent_ip` 的端到端中间件用例 |
 | `resolver.rs` | 37.54% | 188 | 系统解析器探测、失败回退和并发合并分支未覆盖 |
-| `api/nameserver.rs` | 61.73% | 31 | 已覆盖列表；新增/删除/重复名称的错误分支未覆盖 |
+| `api/nameserver.rs` | 83.48% | 19 | 已覆盖全部协议标签、平均耗时和空统计；只剩运行期上游统计聚合（需要真实 `DnsClient`）未覆盖 |
 
 已完成：`api/serve_dns.rs` 行覆盖从 2.83% 升到 83.96%，`api/web_ui.rs`
-10.34% → 93.10%，`api/query_log.rs` 54.29% → 94.29%。
+10.34% → 93.10%，`api/query_log.rs` 54.29% → 94.29%，`api/config.rs`
+71.69% → 95.36%，`api/nameserver.rs` 61.73% → 83.48%。
 
 ## Golden 交付门槛（2026-12-04 起）
 
@@ -73,7 +74,7 @@ Functions 70.82% / Lines 71.94%（20971 行中 5885 行未覆盖）。
 - Windows `cargo test --workspace` 全绿；WSL `cargo llvm-cov --workspace`
   全绿（同时作为 Linux 交叉验证）。
 - 覆盖率不低于 Regions 70% / Functions 70% / Lines 71%；当前为
-  70.02% / 70.82% / 71.94%，留出的余量很小，新增代码必须自带用例。
+  70.85% / 71.31% / 72.81%，新增代码必须自带用例，不能把余量吃回去。
 - `tests/e2e_dns_test.rs` 3 例全过，覆盖缓存命中、address 拦截和
   `max-query-limit`。
 - 审计无高/中严重度问题；低覆盖模块被改动时必须补对应用例，不能整体拉低。
