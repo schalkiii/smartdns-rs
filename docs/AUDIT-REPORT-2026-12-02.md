@@ -16,8 +16,8 @@
 | 文档 | `docs/` 13 份 Markdown（2026-12-04）+ 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
 | CI 工作流 | `build.yml`、`nightly.yml`、`nightly-macos.yml`、`test.yml`、`perf.yml`、`web-ui.yml`、`version.yml`、`wfcleanup.yml` |
 | 测试基线（审计时） | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
-| 测试基线（当前） | 461 个非 e2e：449 passed / 12 ignored + 3 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
-| 覆盖率（当前） | Regions 69.20% / Functions 70.03% / Lines 71.08%（WSL `cargo llvm-cov --workspace`，2026-12-04） |
+| 测试基线（当前） | 464 个非 e2e：452 passed / 12 ignored + 3 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
+| 覆盖率（当前） | Regions 70.02% / Functions 70.82% / Lines 71.94%（WSL `cargo llvm-cov --workspace`，2026-12-04） |
 | WebUI 单测（当前） | 22 个通过（`npm test`，node:test；format/chart/api/dashboard-forms） |
 
 ### 1.2 结构
@@ -241,3 +241,27 @@ Windows 的 `contrib/perf/run_perf_suite.py` 用 Python 客户端，单机上限
 
 本轮没有发现需要登记的新的高/中严重度问题；§五的验证数字是 2026-12-02
 时点，最新数字以本节和 `docs/TEST-MATRIX.md` 为准。
+
+## 九、复查记录（2026-12-04，PR #5）
+
+PR #4 合并后 `main` CI（Test、Performance、WebUI Build）全部通过，release
+已部署并完成 API/DNS/adblock live verify。部署观察到一个新的低严重度问题：
+多个 HTTP 订阅同时到期时是串行下载，3 MB 的 `GOODBYEADS` 会把 977 条的
+`AWAvenue` 规则生效时间拖后约 80 秒。已改为并发拉取到期订阅，仍只在全部
+完成后 reload 一次，避免反复重建中间件链。
+
+七维结论：
+
+| 维度 | 结论 |
+| :--- | :--- |
+| 文档一致性 | `TEST-MATRIX.md`、本报告基线更新到 452 passed / 12 ignored + 3 e2e、覆盖率 70.02/70.82/71.94；`AGENTS.md` 的 domain-set 段补并发拉取说明。 |
+| 文档缺漏 | 新增 DoH、dashboard、查询日志用例后，在 `TEST-MATRIX.md` 和 `CHANGELOG.md` 记录了覆盖范围；未发现新的关键缺口。 |
+| 架构优化点 | 订阅刷新保持“启动只读缓存、监听器起来后后台刷新”的边界；并发只发生在到期批次内部，`next_due` 仍按每个 provider 独立计算。 |
+| 代码写法 | `join_all` 只并发 `spawn_blocking` 的下载任务，结果汇总后统一 reload；未改变失败重试和 reload 失败 5 秒重试的语义。 |
+| 测试覆盖率 | 新增 DoH JSON/wire/非法域名、dashboard 静态资源回退、查询日志过滤分页用例；`api/serve_dns.rs` 2.83% → 83.96%，`api/web_ui.rs` 10.34% → 93.10%，`api/query_log.rs` 54.29% → 94.29%，总量 69.20/70.03/71.08 → 70.02/70.82/71.94。 |
+| 测试严谨性 | DoH 用例断言 JSON 的 `status`/问题段、wire 的 `Content-Type` 与非空 body、非法域名返回 500；dashboard 用例断言 HTML 回退和 `/dashboard/` 307；查询日志用例断言过滤后的 `total` 和分页结果。 |
+| 工程规范 | `cargo fmt --check`、`cargo clippy --all-targets`、Windows `cargo test --workspace`、WSL llvm-cov 全绿；未新增生产依赖。 |
+
+本轮仍未发现需要登记的高/中严重度问题。`docs/TEST-MATRIX.md` 已把
+Regions ≥ 70% / Functions ≥ 70% / Lines ≥ 71% 写成 golden 交付门槛；当前
+70.02/70.82/71.94 刚过线，后续新增代码必须自带用例。
