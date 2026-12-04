@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+### fix(api): 排行统计按域名和客户端 IP 归一化
+
+- `/api/adblock/stats`、`/api/stats/top-domains`、`/api/stats/clients` 统一
+  去掉域名末尾的 DNS 根点，并把客户端 `IP:端口` 归并为 IP；同一域名不再因为
+  `example.com` / `example.com.` 被拆成两项，同一客户端换源端口也不再重复上榜。
+- 新增域名、IPv4/IPv6 客户端与聚合去重的单元测试，e2e 断言同步改为无末尾点。
+
 ### test(api): 覆盖配置编辑与上游协议标签
 
 - 新增 `/api/config/options` 更新、别名规范化和四类非法值用例，覆盖

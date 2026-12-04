@@ -14,6 +14,7 @@ use super::openapi::{
     http::{delete, get, post, put},
     routes,
 };
+use super::stats::{client_key, domain_key};
 use super::{ApiError, DataListPayload, ServeState, StatefulRouter};
 use axum::{Json, extract::State, http::StatusCode};
 
@@ -305,8 +306,8 @@ async fn stats(State(state): State<Arc<ServeState>>) -> Json<AdblockStats> {
     let mut clients: std::collections::HashMap<String, u64> = Default::default();
     for e in q.iter() {
         if e.blocked {
-            *domains.entry(e.domain.clone()).or_default() += 1;
-            *clients.entry(e.client.clone()).or_default() += 1;
+            *domains.entry(domain_key(&e.domain)).or_default() += 1;
+            *clients.entry(client_key(&e.client)).or_default() += 1;
         }
     }
 
