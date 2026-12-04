@@ -225,8 +225,8 @@ impl From<&crate::libdns::proto::op::Message> for DnsResponse {
             TC: message.truncated(),
             RD: message.recursion_desired(),
             RA: message.recursion_available(),
-            AD: message.authoritative(),
-            CD: true,
+            AD: message.authentic_data(),
+            CD: message.checking_disabled(),
             Question: message
                 .queries()
                 .iter()

@@ -438,6 +438,8 @@ mod tests {
         assert_eq!(headers[header::CONTENT_TYPE], "application/json");
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["status"], 5, "REFUSED should be reported: {json}");
+        assert_eq!(json["AD"], false, "AD must map to authentic_data: {json}");
+        assert_eq!(json["CD"], false, "CD must reflect the request: {json}");
         assert!(
             json["Question"][0]["name"]
                 .as_str()

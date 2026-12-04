@@ -8,6 +8,12 @@
 
 ## [Unreleased]
 
+### fix(api): DoH JSON 的 AD/CD 使用真实 DNS 头部
+
+- `DnsResponse` 之前把 `AD` 映射成 authoritative、把 `CD` 硬编码为 `true`，
+  与 Cloudflare DoH JSON 语义不符；改为 `authentic_data()` 和
+  `checking_disabled()`，并加回归断言。
+
 ### fix(domain-set): 并发拉取到期订阅
 
 - 多个 HTTP 订阅同时到期时改为 `join_all` 并发下载，避免 3 MB 的
