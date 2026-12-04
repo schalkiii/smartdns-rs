@@ -440,6 +440,9 @@ just test PTR
 - `tests/e2e_dns_test.rs`：启动真实 `smartdns run` + 假 UDP 上游，覆盖缓存命中、
   `address` 拦截和 `max-query-limit`；另起 `bind-http` 监听器验证 WebUI API
   路由、状态注入和查询日志/统计联动。改 `app.rs` 调度/限流或 `src/api` 路由后必跑。
+- `src/api/mod.rs`：进程内 router 用例直接调用 `routes()`，覆盖 GET 列表接口和
+  address/domain-set 的增删改热加载。e2e 子进程不计入 llvm-cov，改 API handler
+  时优先在这里补用例，再用 e2e 验证真实进程。
 
 断言要校验实际内容（主机名、IP、端口），不要只写 `assert!(x.is_some())`；成功与错误路径都覆盖。
 
@@ -453,8 +456,12 @@ cargo test
 # Run with output
 cargo test -- --nocapture
 
-# Test coverage
-cargo tarpaulin --out Html
+# Test coverage（本机 Windows 缺 profiler_builtins，需在 WSL 跑）
+wsl.exe -d Ubuntu -- bash -lc "cd /mnt/d/workspace/samrtdns-rs &&
+  HOME=/root CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup
+  PATH=/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+  CARGO_TARGET_DIR=/root/smartdns-target
+  cargo llvm-cov --workspace --no-fail-fast --summary-only"
 ```
 
 ### Test Coverage

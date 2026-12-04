@@ -16,7 +16,8 @@
 | 文档 | `docs/` 13 份 Markdown（2026-12-04）+ 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
 | CI 工作流 | `build.yml`、`nightly.yml`、`nightly-macos.yml`、`test.yml`、`perf.yml`、`web-ui.yml`、`version.yml`、`wfcleanup.yml` |
 | 测试基线（审计时） | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
-| 测试基线（当前） | 457 个非 e2e：445 passed / 12 ignored + 3 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
+| 测试基线（当前） | 458 个非 e2e：446 passed / 12 ignored + 3 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
+| 覆盖率（当前） | Regions 68.37% / Functions 68.83% / Lines 70.24%（WSL `cargo llvm-cov --workspace`，2026-12-04） |
 | WebUI 单测（当前） | 22 个通过（`npm test`，node:test；format/chart/api/dashboard-forms） |
 
 ### 1.2 结构
@@ -223,3 +224,20 @@ Windows 的 `contrib/perf/run_perf_suite.py` 用 Python 客户端，单机上限
   四段拓扑与权限、Rust/Node pin 升级流程，以及 macOS runner cancelled、
   release 缺资产、crates.io publish 失败和 WebUI 产物过期的排查方法。
   `AGENTS.md` 的 Release 段和 `docs/README.md` 索引已加指针。
+
+## 八、复查记录（2026-12-04，PR #4）
+
+七维结论：
+
+| 维度 | 结论 |
+| :--- | :--- |
+| 文档一致性 | 发现并修复：`TEST-MATRIX.md`、本报告测试基线仍写 445/437；`AGENTS.md` 覆盖率命令仍写 `cargo tarpaulin`，与本机实际使用的 WSL `cargo llvm-cov` 不符。均已同步。 |
+| 文档缺漏 | 新增进程内 API router 用例后，在 `TEST-MATRIX.md`、`AGENTS.md`、`CHANGELOG.md` 补了用途与覆盖率口径；未发现新的关键缺口。 |
+| 架构优化点 | 直接测试需要构造 `App`，最初把 `App::new` 提到 `pub(crate)`，扩大了生产可见性；已改为 `#[cfg(test)] App::new_for_test` 包装，生产签名保持不变。 |
+| 代码写法 | 新增测试只使用临时目录和 `Drop` 清理，无生产代码改动；未发现重复实现或隐藏 panic。 |
+| 测试覆盖率 | 新增 `src/api/mod.rs` 进程内 router 用例后，WSL llvm-cov：Regions 68.37%、Functions 68.83%、Lines 70.24%（此前 62.59/60.74/63.62）。API 模块从大量 0% 提升到 59%–100%。剩余低点仍是 `dns_client.rs` 34.70%、`app.rs` 43.38%、`server/mod.rs` 28.57%、`dns_mw_ns.rs` 25.53%、`resolver.rs` 37.54%。 |
+| 测试严谨性 | 用例断言 HTTP 状态、JSON 条目内容、重复 address 返回 400、file provider 改名后仍列出、删除后列表为空，不是只断言 200。 |
+| 工程规范 | `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、Windows 全量测试、WSL 全量测试和 markdownlint 均通过；未新增运行时依赖，只加 `tower` 的 `util` dev-feature。 |
+
+本轮没有发现需要登记的新的高/中严重度问题；§五的验证数字是 2026-12-02
+时点，最新数字以本节和 `docs/TEST-MATRIX.md` 为准。

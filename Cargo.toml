@@ -289,6 +289,7 @@ bindgen = "0.72"
 [dev-dependencies]
 indoc = "2"
 tokio = { version = "1.46", features = ["full"] }
+tower = { version = "0.5.2", features = ["util"] }
 # reqwest = { version = "0.12", default-features = false, features = [
 #   "blocking",
 #   "rustls-tls",

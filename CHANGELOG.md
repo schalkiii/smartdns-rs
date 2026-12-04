@@ -22,7 +22,10 @@
   interval 返回 400。删除空的 `PUT /api/addresses` 路由，重复 address 改为 400。
 - WebUI 的 interval 输入拒绝小数，避免后端 `Option<usize>` 反序列化 422。
 - 新增 domain-set 调度、缓存原子写、BOM、file provider 更新和 stats 聚合测试；
-  `cargo test --workspace` 为 445 passed / 12 ignored + 3 e2e。
+  `cargo test --workspace` 为 446 passed / 12 ignored + 3 e2e。
+- 新增 `src/api/mod.rs` 进程内 router 用例，直接覆盖 GET 列表接口、缓存刷新、
+  address 新增/重复/删除、domain-set 新增/改名/删除与热加载；WSL llvm-cov
+  为 Regions 68.37% / Functions 68.83% / Lines 70.24%。
 - 新增 `http_api_exposes_live_state` e2e：真实进程启动 `bind-http`，逐个请求主要
   WebUI API，并断言 DNS 查询进入 `/api/stats`、`/api/query-log` 和
   `/api/stats/top-domains`。

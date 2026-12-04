@@ -142,6 +142,11 @@ impl App {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(cfg: Arc<RuntimeConfig>) -> (IncomingDnsRequest, Self) {
+        Self::new(cfg)
+    }
+
     pub async fn cache(&self) -> Option<Arc<DnsCache>> {
         self.cache.read().await.clone()
     }
