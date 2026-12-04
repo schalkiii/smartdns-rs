@@ -7,7 +7,7 @@
 
 | 项 | 当前值 |
 | :--- | :--- |
-| 分支 | `main` @ `988ef4c`；当前 PR #10 分支 `test/api-config-coverage` |
+| 分支 | `main` @ `c74d4fb`（PR #10 合并后测试基线；PR #11 仅文档收尾） |
 | 全量命令 | `cargo test --workspace` |
 | 结果 | 469 个非 e2e 用例：457 passed / 12 ignored；另 3 个 e2e 全通过（2026-12-04） |
 | Linux 交叉验证 | WSL Ubuntu + Rust 1.100.0：`cargo llvm-cov --workspace` 全量通过（含新增 API 用例） |
