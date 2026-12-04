@@ -41,6 +41,11 @@ import {
   useMutateConfigLines,
   type ConfigLineEntry,
 } from '@/lib/api';
+import {
+  buildConfigLineDelete,
+  buildConfigLineMutation,
+  type ConfigLineDraft,
+} from '@/lib/dashboard-forms';
 import { FAMILY_DEFS } from '@/lib/config-catalog';
 
 interface SnackbarState {
@@ -49,13 +54,7 @@ interface SnackbarState {
   severity: 'success' | 'error';
 }
 
-interface EditState {
-  mode: 'add' | 'edit';
-  index?: number;
-  key: string;
-  value: string;
-  comment: string;
-}
+type EditState = ConfigLineDraft;
 
 export default function ConfigLinesEditor({ family }: { family: string }) {
   const def = FAMILY_DEFS[family];
@@ -91,14 +90,7 @@ export default function ConfigLinesEditor({ family }: { family: string }) {
   function submitEdit() {
     if (!edit) return;
     mutate.mutate(
-      {
-        family,
-        action: edit.mode === 'add' ? 'add' : 'update',
-        key: edit.key,
-        value: edit.value.trim(),
-        index: edit.index,
-        comment: edit.comment.trim() || null,
-      },
+      buildConfigLineMutation(family, edit),
       {
         onSuccess: () => {
           setEdit(null);
@@ -118,12 +110,7 @@ export default function ConfigLinesEditor({ family }: { family: string }) {
   function confirmDelete() {
     if (!deleting) return;
     mutate.mutate(
-      {
-        family,
-        action: 'delete',
-        key: deleting.key,
-        index: deleting.index,
-      },
+      buildConfigLineDelete(family, deleting),
       {
         onSuccess: () => {
           setDeleting(null);

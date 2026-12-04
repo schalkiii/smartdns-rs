@@ -39,6 +39,11 @@ import {
   useDeleteDomainSet,
   useAdblockStats,
 } from "@/lib/api";
+import {
+  buildSubscriptionCreate,
+  buildSubscriptionUpdate,
+  summarizeDomainSets,
+} from "@/lib/dashboard-forms";
 
 interface SnackbarState {
   open: boolean;
@@ -66,10 +71,7 @@ export default function AdblockTab() {
   const updateSet = useUpdateDomainSet();
   const deleteSet = useDeleteDomainSet();
 
-  const totalRules =
-    sets?.data?.reduce((sum, s) => sum + s.rule_count, 0) ?? 0;
-  const totalAllow =
-    sets?.data?.reduce((sum, s) => sum + s.allow_count, 0) ?? 0;
+  const totals = summarizeDomainSets(sets?.data);
 
   return (
     <Box>
@@ -166,7 +168,7 @@ export default function AdblockTab() {
                 </Typography>
               </Box>
               <Typography variant="h5" sx={{ fontWeight: 700 }}>
-                {totalRules.toLocaleString()}
+                {totals.rules.toLocaleString()}
               </Typography>
               <Typography variant="caption" color="text.secondary">
                 所有订阅的 block 集条目总和
@@ -197,7 +199,7 @@ export default function AdblockTab() {
                 </Typography>
               </Box>
               <Typography variant="h5" sx={{ fontWeight: 700 }}>
-                {totalAllow.toLocaleString()}
+                {totals.allows.toLocaleString()}
               </Typography>
               <Typography variant="caption" color="text.secondary">
                 @@ 例外（adblock 格式）总和
@@ -502,7 +504,6 @@ export default function AdblockTab() {
 interface SubscriptionInput {
   name: string;
   url: string;
-  contentType: string;
   interval?: number | null;
 }
 
@@ -600,12 +601,9 @@ function AddSubscriptionDialog({
           variant="contained"
           disabled={!valid || submitting}
           onClick={() => {
-            onSubmit({
-              name: name.trim(),
-              url: url.trim(),
-              content_type: contentType,
-              interval: interval ? Number(interval) : null,
-            });
+            onSubmit(
+              buildSubscriptionCreate({ name, url, contentType, interval })
+            );
             setName("");
             setUrl("");
             setContentType("adblock");
@@ -680,12 +678,9 @@ function EditSubscriptionDialog({
           variant="contained"
           disabled={!url.trim() || submitting}
           onClick={() => {
-            onSubmit({
-              name: target?.name ?? "",
-              url: url.trim(),
-              contentType: "",
-              interval: interval ? Number(interval) : null,
-            });
+            onSubmit(
+              buildSubscriptionUpdate(target?.name ?? "", { url, interval })
+            );
           }}
         >
           {submitting ? "保存中…" : "保存"}

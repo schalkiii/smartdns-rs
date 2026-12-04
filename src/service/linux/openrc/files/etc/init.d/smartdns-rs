@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+
+name="smartdns-rs"
+description="SmartDNS-rs DNS server"
+
+command="/usr/sbin/smartdns"
+command_args="run -c /etc/smartdns/smartdns.conf -p /var/run/smartdns.pid"
+command_background=true
+pidfile="/var/run/smartdns.pid"
+
+depend() {
+    need net
+    use dns logger
+}

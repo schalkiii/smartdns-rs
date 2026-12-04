@@ -8,6 +8,53 @@
 
 ## [Unreleased]
 
+### test(webui): 覆盖 dashboard 表单请求体与订阅统计
+
+- 新增 `webui/src/lib/dashboard-forms.ts`，把配置行新增/编辑/删除和
+  domain-set 新增/编辑的请求体归一化、订阅规则数汇总抽成纯函数。
+- `ConfigLinesEditor`、`AdblockTab` 改用这些函数，提交时继续 trim 值、
+  空注释转 `null`、非数字更新间隔转 `null`。
+- `dashboard-forms.test.ts` 新增 7 例；`npm test` 共 22 例通过，仍不引入 DOM
+  测试依赖。
+
+### test(ping): 让最快地址选择用例不依赖 ICMP 和外网
+
+- `test_ping_fatest` 原来用 `127.0.0.1` ICMP 和公网 TCP 地址；WSL 等没有
+  ICMP 权限的环境会先完成公网 TCP，断言随机失败。
+- 改为一个本机监听端口加一个绑定后释放的端口，只断言可连接端点被选中，
+  Windows 和 WSL 都能稳定通过。
+
+### feat(service): 支持 OpenRC
+
+- 新增 OpenRC 服务定义：安装 `/etc/init.d/smartdns-rs`，用 `rc-update add`
+  注册到 `default`，用 `rc-service` 启停、重启和查状态。
+- 检测顺序为 systemd → OpenRC → sysvinit；OpenRC 也使用 `/etc/init.d`，
+  必须排在通用 sysvinit 之前，否则会被误判。
+- 新增 OpenRC 脚本静态快照测试，锁定 `openrc-run` 解释器、二进制路径、配置
+  路径、pid 文件和后台启动参数。
+
+### test(service): 补 Linux 服务模板快照
+
+- systemd unit 与三份 initd 脚本新增 3 个跨平台静态快照用例，锁定
+  `/usr/sbin/smartdns`、`/var/run/smartdns.pid`、systemd 的
+  `ExecStart`/`WantedBy` 以及 Debian/OpenWrt/others 各自的启动入口。
+- 本机是 Windows，Linux 专属模块不参与编译；这些用例让模板内容在本地也能
+  被门禁检查，命令拼装仍由 Linux CI 编译验证。
+
+### docs(ci): 补工作流拓扑与排查手册
+
+- 新增 `docs/CI.md`：记录 Test/WebUI/Performance/Nightly/Version/Build 的触发
+  与职责、reusable build 的四段拓扑和权限、Rust/Node pin 升级流程，以及
+  macOS runner cancelled、release 缺资产、crates.io publish 失败等排查方法。
+- `AGENTS.md` 的发布段和 `docs/README.md` 索引加入口，避免 CI 操作只靠记忆。
+
+### fix(service): 覆盖安装内容时截断旧文件并补安装器测试
+
+- `Installer` 写内嵌内容时补 `truncate(true)`：目标文件原来的内容比新内容长
+  时，旧尾部不会再残留；默认配置和服务文件覆盖场景因此不会写出脏数据。
+- 新增 7 个跨平台安装器用例，覆盖 `Backup`、`Preserve`、`Keep`、
+  `RemoveIfEmpty` 和覆盖写截断；Windows 服务定义补 1 个命令快照用例。
+
 ### fix(scheduler): 空闲期完成的请求及时归还 active_queries
 
 - 调度循环阻塞在 `recv_many` 时不会执行 `reap_tasks`，上一批已完成的任务仍

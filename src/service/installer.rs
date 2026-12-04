@@ -397,7 +397,7 @@ impl Installer {
                     InstallContentOrPath::Content(bytes) => {
                         let opts = {
                             let mut opts = OpenOptions::new();
-                            opts.create(true).write(true);
+                            opts.create(true).write(true).truncate(true);
                             #[cfg(unix)]
                             if let Some(mode) = *mode {
                                 use std::os::unix::fs::OpenOptionsExt;
@@ -486,24 +486,146 @@ impl Installer {
 #[cfg(test)]
 mod tests {
 
-    use chrono::Local;
-    use std::path::Path;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
+    fn temp_path(label: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "smartdns-installer-{}-{stamp}-{seq}-{label}",
+            std::process::id()
+        ))
+    }
+
+    fn remove_if_exists(path: &Path) {
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+
     #[test]
     fn test_install_success() {
-        let file_path = format!("./logs/installer-abc-{:#x}.txt", Local::now().timestamp());
-        let file_path = Path::new(file_path.as_str());
+        let file_path = temp_path("success.txt");
 
         assert!(!file_path.exists());
 
         let installer = Installer::builder()
-            .add_item((file_path, b"hi123".as_ref(), 0o755))
+            .add_item((file_path.as_path(), b"hi123".as_ref(), 0o755))
             .build();
         installer.install().unwrap();
         assert!(file_path.exists());
         installer.uninstall(true).unwrap();
         assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn test_install_override_truncates_existing_content() {
+        let dest = temp_path("truncate.txt");
+        fs::write(&dest, b"a much longer old content").unwrap();
+
+        let installer = Installer::builder()
+            .add_item((dest.as_path(), b"new".as_ref()))
+            .build();
+        installer.install().unwrap();
+
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        remove_if_exists(&dest);
+    }
+
+    #[test]
+    fn test_install_backup_keeps_previous_content() {
+        let dest = temp_path("backup.txt");
+        let backup = PathBuf::from(format!("{}.bak", dest.display()));
+        fs::write(&dest, b"old").unwrap();
+
+        let installer = Installer::builder()
+            .add_item((dest.as_path(), b"new".as_ref(), InstallStrategy::Backup))
+            .build();
+        installer.install().unwrap();
+
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+
+        remove_if_exists(&dest);
+        remove_if_exists(&backup);
+    }
+
+    #[test]
+    fn test_install_preserve_writes_default_copy() {
+        let dest = temp_path("preserve.txt");
+        let default = PathBuf::from(format!("{}.default", dest.display()));
+        fs::write(&dest, b"old").unwrap();
+
+        let installer = Installer::builder()
+            .add_item((dest.as_path(), b"new".as_ref(), InstallStrategy::Preserve))
+            .build();
+        installer.install().unwrap();
+
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert_eq!(fs::read(&default).unwrap(), b"new");
+
+        remove_if_exists(&dest);
+        remove_if_exists(&default);
+    }
+
+    #[test]
+    fn test_uninstall_keep_leaves_file() {
+        let dest = temp_path("keep.txt");
+        fs::write(&dest, b"old").unwrap();
+
+        let installer = Installer::builder()
+            .add_item((
+                dest.as_path(),
+                b"new".as_ref(),
+                InstallStrategy::Overide,
+                UninstallStrategy::Keep,
+            ))
+            .build();
+        installer.install().unwrap();
+        installer.uninstall(false).unwrap();
+
+        assert!(dest.exists());
+        remove_if_exists(&dest);
+    }
+
+    #[test]
+    fn test_uninstall_remove_if_empty_removes_empty_directory() {
+        let dir = temp_path("empty-dir");
+        let installer = Installer::builder()
+            .add_item((dir.clone(), UninstallStrategy::RemoveIfEmpty))
+            .build();
+
+        installer.install().unwrap();
+        assert!(dir.is_dir());
+
+        installer.uninstall(false).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn test_uninstall_remove_if_empty_keeps_non_empty_directory() {
+        let dir = temp_path("non-empty-dir");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("keep.txt"), b"keep").unwrap();
+
+        let installer = Installer::builder()
+            .add_item((dir.clone(), UninstallStrategy::RemoveIfEmpty))
+            .build();
+        installer.install().unwrap();
+        installer.uninstall(false).unwrap();
+
+        assert!(dir.join("keep.txt").exists());
+        remove_if_exists(&dir);
     }
 }

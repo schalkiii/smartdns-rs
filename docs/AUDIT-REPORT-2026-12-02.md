@@ -12,12 +12,12 @@
 | :--- | :--- |
 | Rust 源文件 | 167 个，32,870 行（`src/`） |
 | 集成测试文件 | 1 个（`tests/e2e_dns_test.rs`；审计时的影子测试已删除） |
-| WebUI 源码 | 17 个文件（`webui/src/`），`webui/out/` 有 40 个入库构建产物 |
-| 文档 | `docs/` 12 份 Markdown（2026-12-04）+ 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
+| WebUI 源码 | 19 个文件（`webui/src/`），`webui/out/` 有 40 个入库构建产物 |
+| 文档 | `docs/` 13 份 Markdown（2026-12-04）+ 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
 | CI 工作流 | `build.yml`、`nightly.yml`、`nightly-macos.yml`、`test.yml`、`perf.yml`、`web-ui.yml`、`version.yml`、`wfcleanup.yml` |
 | 测试基线（审计时） | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
-| 测试基线（当前） | 426 + 2 e2e passed / 12 ignored（2026-12-04，见 `TEST-MATRIX.md`） |
-| WebUI 单测（当前） | 15 个通过（`npm test`，node:test；format/chart/api） |
+| 测试基线（当前） | 437 + 2 e2e passed / 12 ignored（2026-12-04，见 `TEST-MATRIX.md`） |
+| WebUI 单测（当前） | 22 个通过（`npm test`，node:test；format/chart/api/dashboard-forms） |
 
 ### 1.2 结构
 
@@ -32,8 +32,8 @@
   未知键会被静默当成空行（已在 AGENTS.md 记录）。
 - HTTP API `src/api/`：axum + utoipa，`stats`、`query_log`、
   `domain_set`、`config`、`nameserver` 等。
-- 服务管理 `src/service/`：systemd / sysvinit（Linux）、
-  launchctl / brew（macOS）、Windows Service。
+- 服务管理 `src/service/`：systemd / OpenRC / sysvinit（Linux）、
+  OpenWrt procd（放在 initd 脚本里）、launchctl / brew（macOS）、Windows Service。
 
 ### 1.3 质量水平
 
@@ -42,8 +42,8 @@
   `src/dns_mw_cache.rs`、`src/dnsmasq.rs` 覆盖较厚。
 - 文档与 C 版对齐做得细：`docs/port-gap-analysis.md` 逐条记录 114 条 C 指令的移植状态与启用写法。
 - 主要短板：网络/策略类路径（`dns_mw_ns.rs`）此前几乎没有单测；`tests/`
-  端到端回归只剩 1 个文件；WebUI 测试刚起步（node:test 覆盖 format/chart/api
-  15 例，组件仍未覆盖）。
+  端到端回归只剩 1 个文件；WebUI 测试刚起步（node:test 覆盖
+  format/chart/api/dashboard-forms 22 例，组件 DOM 渲染仍未覆盖）。
 
 ## 二、问题清单
 
@@ -60,7 +60,7 @@
 | ID | 位置 | 问题 | 严重度 | 影响 | 本轮状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | D-4 | `AGENTS.md` | CI 工具链 pin、macOS 隔离原因、`cleanliness` 合并未成文 | 中 | 新人/Agent 不知道为何不能回退到 `stable` | 已修（补两段说明） |
-| D-5 | `docs/` | 服务管理器支持范围（仅 systemd / sysvinit）没有文档 | 低 | 容器/Alpine 用户遇到「无服务管理器」不知如何处理 | 已修（错误信息 + 本报告） |
+| D-5 | `docs/` | 服务管理器支持范围（systemd / OpenRC / sysvinit）没有文档 | 低 | 容器/Alpine 用户遇到「无服务管理器」不知如何处理 | 已修（错误信息 + 本报告；OpenRC 新增） |
 
 ### 2.3 架构优化点
 
@@ -80,6 +80,7 @@
 | C-4 | `src/dns_mw_ns.rs` | `handle_strategy_result` 的 `unreachable!()` 是生产代码 panic 点 | 中 | 上游应答在过滤/别名展开后变化时进程崩溃 | 已修（退回第一个可用应答） |
 | C-5 | `src/service/linux/mod.rs`、`runit/mod.rs` | 无 systemd/init.d 时 `unimplemented!()`；`runit` 模块只有 `todo!()` 且从未接线 | 中 | 精简容器执行 `service install` 直接 backtrace | 已修（返回 `Unsupported`，删除死模块） |
 | C-6 | `Cargo.toml` | `--features disable_icmp_ping` 构建会报 `surge-ping` 未使用 | 低 | 只影响该 feature 组合，默认构建无告警 | 已知接受（feature 与依赖的固有张力） |
+| C-7 | `src/service/installer.rs` | 写文件内容时只开 `create/write`，没有 `truncate`；覆盖较短内容会留下旧文件尾部 | 中 | 安装默认配置或升级服务文件时可能留下脏数据，配置解析结果不可预期 | 已修（`truncate(true)`，并用失败用例复现后锁定） |
 
 ### 2.5 测试覆盖率
 
@@ -87,8 +88,8 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | T-1 | `src/dns_mw_ns.rs` | 771 行、全项目最复杂的策略逻辑（FirstPing / FastestIp / FastestResponse / most_frequent_ip）只有 1 个联网 `#[ignore]` 测试 | 高 | 策略回归只能靠线上表现发现 | 已修（9 个纯函数单测） |
 | T-2 | `tests/stats_test.rs`、`tests/cache_prefetch_test.rs` | 影子实现：自定义 `StatsCounter` / `PrefetchConfig`+`ExponentialBackoff`+`PrefetchRateLimiter`，不复用真实 crate（后者在 `src/` 里根本没有对应类型），改坏真实现测试仍绿 | 中 | 虚假的安全感 | 已修（两个文件都删除；真实逻辑单测在 `app.rs`，prefetch 堆键另有 3 个单测） |
-| T-3 | `webui/src/` | WebUI 测试刚起步：node:test 已覆盖 `format.ts`、`chart.ts`、`api.ts` 15 例，组件仍为零覆盖 | 中 | 前端回归仍主要靠手点 | 部分完成（2026-12-04：node:test + chart/api；CI 已跑 `npm test`；剩余组件） |
-| T-4 | `src/service/` | 服务定义、安装项、命令拼装无单测 | 低 | 平台差异靠人工验证 | 已知接受（Linux 专属代码需真机/容器验证；Windows 上无法编译覆盖） |
+| T-3 | `webui/src/` | WebUI 测试刚起步：node:test 已覆盖 `format.ts`、`chart.ts`、`api.ts` 15 例，组件仍为零覆盖 | 中 | 前端回归仍主要靠手点 | 已修（2026-12-04：新增 `dashboard-forms.ts` 7 例，覆盖配置行和订阅表单请求体、订阅统计；`npm test` 22 例。未引入 DOM 依赖，组件 DOM 渲染仍靠手点） |
+| T-4 | `src/service/` | 服务定义、安装项、命令拼装原无单测 | 低 | 平台差异靠人工验证 | 已修（2026-12-04：`Installer` 7 例、Windows 服务定义 1 例、Linux 服务模板 4 例；Linux 已用 WSL 全量 check/clippy/test 验证） |
 | T-5 | `tests/` | 端到端链路（UDP 收包 → 缓存 → 假上游 → 应答）无测试文件 | 中 | 调度/限流/中间件顺序缺回归 | 已修（`tests/e2e_dns_test.rs`，2026-12-04） |
 | T-8 | `wire::connection_provider_tests` | 信号量并发用例直接抢进程级全局许可，并行用例会短暂占用，`try_acquire` 随机失败 | 中 | 推送/CI 随机红（2026-12-02 实际踩到） | 已修（改用独立实例验证同一并发上限） |
 
@@ -126,6 +127,9 @@
 | T-5 | 新增真实进程级 e2e：`smartdns run` 子进程 + 假 UDP 上游，覆盖缓存命中、`address` 拦截不访问上游、`max-query-limit` 回 REFUSED；顺带修复空闲期 `active_queries` 不归还 | `tests/e2e_dns_test.rs`、`src/app.rs` | `cargo test --test e2e_dns_test`；连跑 3 次通过 |
 | A-3 | UDP 改为多个接收循环，处理完直接 `send_to`，去掉单点 `UdpStream` 通道 | `src/server/udp.rs` | 新增真实 UDP 收发单测；dnsperf 对照见 `docs/PARITY-AND-PERF-2026-12-02.md` |
 | A-2 | 无审计消费者时跳过 `DnsAuditRecord`，直接填查询日志条目 | `src/dns_mw_audit.rs` | 全量测试；dnsperf 压测 |
+| C-7 | 内容写入改为 `truncate(true)`，覆盖时清掉旧尾部；补 Backup/Preserve/Keep/RemoveIfEmpty 与截断回归用例 | `src/service/installer.rs` | `cargo test service::installer::tests`：7 passed；全量测试 |
+| T-4 | 补 Windows 服务定义命令快照测试，验证 `sc.exe` 安装/卸载/启停/状态参数与 `binpath` | `src/service/windows/mod.rs`、`src/service/service_manager.rs` | `cargo test service::windows::tests`：1 passed |
+| D-6 | 新增 `docs/CI.md`：workflow 拓扑、reusable build 权限、Rust/Node pin、macOS cancelled/release 缺包/crates.io 失败排查；`AGENTS.md` 加指针 | `docs/CI.md`、`AGENTS.md`、`docs/README.md` | markdownlint；YAML 解析 |
 | T-8 | 信号量用例改用独立实例，构造逻辑抽 `new_socket_create_semaphore()` | `src/libdns/custom/connection_provider.rs`、`connection_provider_tests.rs` | 全量测试连跑；推送前门禁通过 |
 | E-1 | darwin 拆独立 job/workflow；`release`、`build-docker` 要求完整产物集 | `.github/workflows/{build,nightly,nightly-macos}.yml` | `python -c yaml.safe_load` 校验；`gh workflow view` |
 | E-2 | composite setup 默认 `rust_toolchain: 1.100.0` | `.github/actions/setup/action.yml` | 本地 `cargo +1.100.0 fmt/clippy` |
@@ -138,8 +142,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | A-2 | 查询日志惰性化：仅在 WebUI 查询日志被访问时收集；Top 统计改用计数器而非保存全量条目 | `src/dns_mw_audit.rs`、`src/api/query_log.rs`、`src/api/stats.rs` | 压测前后 QPS 对比；Top 域名结果与旧版一致 | P2（剩余部分需产品决策） | 串行 |
 | T-3 | WebUI 测试：继续用现有 node:test（不引入 vitest），下一步覆盖组件交互 | `webui/src/lib/*.test.ts`、`webui/src/app/**` | `npm test` 已进 WebUI CI | P2（剩余组件） | 可并行 |
-| T-4 | 为 `initd`/`systemd` 的服务文件内容与 `Installer` 项做快照测试 | `src/service/linux/*/mod.rs` | `cargo test service` | P2 | 可并行 |
-| D-6 | 补 `docs/CI.md`：job 拓扑、pin 升级流程、nightly 失败排查 | `docs/CI.md`、`AGENTS.md` | 文档评审 | P3 | 可并行 |
+| T-4 | ~~为 `initd`/`systemd` 的服务文件内容补快照测试~~ 已完成；Linux 全量已在 WSL 验证 | `src/service/mod.rs` | `cargo test service::tests`：4 passed；WSL `cargo test --workspace`：432 passed / 12 ignored | 已关闭 | — |
 
 ## 四、优先级与并行性
 
@@ -148,21 +151,26 @@
   「UDP 单点吞吐」。
 - **P1（已完成）**：T-5（app 级端到端回归，见 §3.1）。
 - **P2**：T-3、T-4、A-2 剩余部分，写集互不重叠，可并行。
-- **P3**：D-6。
+- **P3（已完成）**：D-6。
 
 `affected_files` 汇总（并行门禁输入）：
 
 - A-2：`src/dns_mw_audit.rs`、`src/api/query_log.rs`、`src/api/stats.rs`、`src/app.rs`
 - T-3：`webui/src/lib/chart.ts`、`webui/src/lib/api.ts`、`webui/src/lib/*.test.ts`、`webui/src/app/**`
-- T-4：`src/service/linux/initd/mod.rs`、`src/service/linux/systemd/mod.rs`、`src/service/service_manager.rs`
-- D-6：`docs/CI.md`、`AGENTS.md`
+- T-4：`src/service/mod.rs`（Linux 模板快照已补；无剩余写集）
 
 ## 五、验证记录（本轮）
 
 ```text
 cargo fmt --all -- --check                       exit 0
 cargo clippy --all-targets -- -D warnings        exit 0（零 warning）
-cargo test --workspace                           423 passed / 0 failed / 12 ignored
+cargo test --workspace                           437 passed / 0 failed / 12 ignored
+cargo test --test e2e_dns_test                    2 passed / 0 failed
+WSL: cargo check --bin smartdns                  exit 0（Linux 目标）
+WSL: cargo clippy --all-targets -- -D warnings   exit 0（Linux 目标）
+WSL: cargo test --workspace                      432 passed / 0 failed / 12 ignored
+cd webui && npm test                             22 passed / 0 failed
+cd webui && npm run build                        exit 0
 python -c "yaml.safe_load(...)"                  8 个 workflow + composite action 全部通过
 ```
 
@@ -182,9 +190,11 @@ Windows 的 `contrib/perf/run_perf_suite.py` 用 Python 客户端，单机上限
 ## 六、遗留与需要拍板
 
 1. `bind-cert-key-pass` 仍只解析不解密（`docs/port-gap-analysis.md` §22.9），加密私钥需先手工解密。
-2. OpenRC / Procd 服务管理器未实现（`TODO.md`），当前只支持 systemd / sysvinit。
+2. OpenRC 已补服务定义和 init 脚本，Procd 已由 OpenWrt initd 脚本覆盖；两者
+   本机只做了模板静态检查，实际启停仍需 OpenRC/OpenWrt 环境验证。
 3. A-2 的剩余部分（查询日志惰性收集）会改变 WebUI「打开面板就能看到最近查询」的语义，属于产品决策，需确认后再动。
-4. T-3 已确定用 Node 内置 `node:test`，不再引入 vitest；`api.ts` 已覆盖，剩余工作是补组件交互，不增加前端依赖。
+4. T-3 已确定用 Node 内置 `node:test`，不再引入 vitest；表单请求体和订阅统计已抽成
+   `dashboard-forms.ts` 并覆盖，组件 DOM 渲染不增加前端依赖，仍靠手点。
 
 ## 七、后续进展（2026-12-04）
 
@@ -194,8 +204,22 @@ Windows 的 `contrib/perf/run_perf_suite.py` 用 Python 客户端，单机上限
 - 该用例顺带暴露并修复：调度循环阻塞在 `recv_many` 时，上一批已完成的请求
   不会归还 `active_queries`，低上限下下一批请求会被误拒。现在收到新批次后
   先回收已完成任务，再计入本批请求。
-- T-3 部分完成：dashboard 的五条趋势 series 组装抽到
+- T-3 完成（本地可验证部分）：dashboard 的五条趋势 series 组装抽到
   `webui/src/lib/chart.ts`，由 `chart.test.ts` 覆盖历史映射、空历史兜底、
   stats 为空和输入不可变；`api.test.ts` 覆盖请求封装与查询参数；加上原有
-  `format.test.ts`，`npm test` 共 15 例通过。`web-ui.yml` 的 Node 升到 22，
-  并在构建前跑 `npm test`。剩余组件交互覆盖。
+  `format.test.ts` 和新增 `dashboard-forms.test.ts`（配置行增删改、订阅
+  新增/编辑请求体、interval 归一化、订阅规则汇总），`npm test` 共 22 例
+  通过。`web-ui.yml` 的 Node 升到 22，并在构建前跑 `npm test`。组件 DOM
+  渲染仍由手点覆盖，不引入 jsdom/testing-library。
+- T-4 完成（本地可验证部分）：`Installer` 新增 7 个跨平台用例，覆盖 Backup/Preserve/
+  Keep/RemoveIfEmpty 和覆盖写截断；Windows 服务定义新增 1 个命令快照用例；
+  systemd unit、三份 initd 脚本和 OpenRC 脚本新增 4 个跨平台静态快照用例，
+  锁定 `/usr/sbin/smartdns`、`/var/run/smartdns.pid` 和各发行版入口。覆盖写
+  旧文件较长时曾残留尾部，已用回归用例锁定并改为 `truncate(true)`。Linux
+  专属模块已在 WSL 用 Rust 1.100.0 跑过 `cargo check`、`cargo clippy
+  --all-targets` 和 `cargo test --workspace`，432 passed / 12 ignored。当前
+  Windows 全量为 437 个非 e2e + 2 个 e2e 通过。
+- D-6 完成：新增 `docs/CI.md`，记录各 workflow 的触发/职责、reusable build
+  四段拓扑与权限、Rust/Node pin 升级流程，以及 macOS runner cancelled、
+  release 缺资产、crates.io publish 失败和 WebUI 产物过期的排查方法。
+  `AGENTS.md` 的 Release 段和 `docs/README.md` 索引已加指针。

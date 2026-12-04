@@ -7,9 +7,8 @@
 
 ## 服务管理器
 
-- [x] systemd / sysvinit（Linux）、launchctl（macOS）、sc（Windows）
-- [ ] OpenRC
-- [ ] Procd（OpenWrt）
+- [x] systemd / sysvinit / OpenRC（Linux）、launchctl（macOS）、sc（Windows）
+- [x] Procd（OpenWrt）；由 OpenWrt 的 initd 脚本使用 procd
 
 ## 配置指令
 
@@ -20,11 +19,12 @@
 
 ## 测试与文档（来自 2026-12-02 审计）
 
-- [ ] T-3：WebUI 测试剩余部分（node:test 已覆盖 `format.ts`、`chart.ts`、
-  `api.ts` 共 15 例，CI 已跑 `npm test`；继续补组件交互）
-- [ ] T-4：为 initd/systemd 服务文件与安装项补快照测试
+- [x] T-3：WebUI 测试（node:test 覆盖 `format.ts`、`chart.ts`、`api.ts`、
+  `dashboard-forms.ts` 共 22 例；组件提交/统计逻辑已覆盖，CI 已跑 `npm test`）
+- [x] T-4：`Installer` 7 例、Windows 服务定义 1 例、Linux 服务模板快照 4 例；
+  Linux 已用 WSL 全量 check/clippy/test 验证
 - [ ] A-2：查询日志惰性收集（会改变「打开面板即可看最近查询」的语义，
   需先确认产品行为）
-- [ ] D-6：补 `docs/CI.md`（job 拓扑、工具链 pin 升级、nightly 排查）
+- [x] D-6：补 `docs/CI.md`（job 拓扑、工具链 pin 升级、nightly 排查）
 
 T-5 已完成，见 `tests/e2e_dns_test.rs`；其余已修项不再回填到本文件。

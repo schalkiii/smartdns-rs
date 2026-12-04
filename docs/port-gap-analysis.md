@@ -419,8 +419,8 @@ debug-save-fail-packet-dir /var/tmp/smartdns-fail   # 默认 /tmp/smartdns
 
 - `bind-cert-key-pass`：能被解析并存进配置（`RuntimeConfig::bind_cert_key_pass`），但加载私钥时
   不会用它解密，属于**写了也没用**的指令。加密私钥请先自行解密成明文 PEM，再配 `bind-cert-key`。
-  其余 C 版指令均已按语义接线；本项是 `TODO.md` 里配置指令中唯一未勾选项
-  （`TODO.md` 服务管理器部分的 OpenRC / Procd 未实现，属另一类）。
+  其余 C 版指令均已按语义接线；本项是 `TODO.md` 里配置指令中唯一未勾选项。
+  服务管理器部分已补 OpenRC，OpenWrt 由 initd 的 procd 脚本覆盖，不属于指令缺口。
 
 ## 23. Rust 版新增的可观测指标（非 C 指令）
 

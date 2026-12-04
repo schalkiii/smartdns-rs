@@ -882,26 +882,33 @@ mod tests {
 
     #[test]
     fn test_ping_fatest() {
+        // 只依赖本机回环：一个监听端口会接受连接，另一个端口绑定后立即释放，
+        // 连接会被拒绝。这样不依赖 ICMP 权限或外网可达性，WSL/容器里也能稳定跑。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_addr = listener.local_addr().unwrap();
+        let acceptor = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
                 let out = ping_fastest(
-                    [
-                        "127.0.0.1".parse().unwrap(),
-                        "icmp://8.8.8.8".parse().unwrap(),
-                        "icmp://223.6.6.6".parse().unwrap(),
-                        "tcp://223.5.5.5:443".parse().unwrap(),
-                        "tcp://223.5.5.5:4446".parse().unwrap(),
-                    ]
-                    .into(),
-                    Default::default(),
+                    vec![PingAddr::Tcp(closed_addr), PingAddr::Tcp(open_addr)],
+                    PingOptions::default().with_timeout(Duration::from_secs(2)),
                 )
                 .await
                 .unwrap();
-                assert_eq!(out.destination, "127.0.0.1".parse::<PingAddr>().unwrap());
+                assert_eq!(out.destination, PingAddr::Tcp(open_addr));
             });
+
+        acceptor.join().unwrap();
     }
 
     #[test]

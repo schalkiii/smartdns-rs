@@ -13,6 +13,7 @@
 | `AUDIT-REPORT-2026-12-02.md` | 最近一次全面审计；文末有后续进展 |
 | `port-gap-analysis.md` | C 版指令逐项覆盖与启用写法 |
 | `TEST-MATRIX.md` | 当前测试基线与已知缺口 |
+| `CI.md` | GitHub Actions 的 job 拓扑、工具链 pin 与常见失败排查 |
 | `PARITY-AND-PERF-2026-12-02.md` | 同机吞吐/延迟对照与口径 |
 | `DNS-TROUBLESHOOTING-PLAYBOOK.md` | DNS 慢/超时的排查方法学 |
 | `EVAL-ADBLOCK-SUPPORT.md` | adblock 列表支持范围与边界 |
