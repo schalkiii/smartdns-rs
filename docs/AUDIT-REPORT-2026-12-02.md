@@ -265,3 +265,13 @@ PR #4 合并后 `main` CI（Test、Performance、WebUI Build）全部通过，re
 本轮仍未发现需要登记的高/中严重度问题。`docs/TEST-MATRIX.md` 已把
 Regions ≥ 70% / Functions ≥ 70% / Lines ≥ 71% 写成 golden 交付门槛；当前
 70.02/70.82/71.94 刚过线，后续新增代码必须自带用例。
+
+## 十、复查记录（2026-12-04，PR #6）
+
+补 DoH 用例时发现 `api/serve_dns.rs` 的 JSON 字段映射错误：
+
+- `AD` 取的是 `message.authoritative()`（AA 位），应取 `authentic_data()`；
+- `CD` 硬编码为 `true`，应反映请求/应答头的 `checking_disabled()`。
+
+已修正并加断言：默认查询的 `AD`/`CD` 都应为 `false`。其余六个维度未发现
+新的高/中严重度问题；`api/serve_dns.rs` 行覆盖保持 83.96% 以上。
