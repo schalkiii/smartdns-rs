@@ -16,8 +16,8 @@
 | 文档 | `docs/` 13 份 Markdown（2026-12-04）+ 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
 | CI 工作流 | `build.yml`、`nightly.yml`、`nightly-macos.yml`、`test.yml`、`perf.yml`、`web-ui.yml`、`version.yml`、`wfcleanup.yml` |
 | 测试基线（审计时） | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
-| 测试基线（当前） | 464 个非 e2e：452 passed / 12 ignored + 3 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
-| 覆盖率（当前） | Regions 70.02% / Functions 70.82% / Lines 71.94%（WSL `cargo llvm-cov --workspace`，2026-12-04） |
+| 测试基线（当前） | 469 个非 e2e：457 passed / 12 ignored + 3 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
+| 覆盖率（当前） | Regions 70.85% / Functions 71.31% / Lines 72.81%（WSL `cargo llvm-cov --workspace`，2026-12-04） |
 | WebUI 单测（当前） | 22 个通过（`npm test`，node:test；format/chart/api/dashboard-forms） |
 
 ### 1.2 结构
@@ -320,3 +320,31 @@ Regions 70.85% / Functions 71.31% / Lines 72.81%，回到门槛以上。
 
 未发现新的高/中严重度问题；测试只改 `src/api` 的 `#[cfg(test)]` 代码，
 不改变 release 行为。
+
+## 十四、最终交付与验收（2026-12-04）
+
+PR #7（早刷新）、#8（测试临时目录撞名）、#10（配置编辑与上游标签覆盖）已合并，
+代码基线为 `c74d4fb`（PR #11 仅文档收尾）。release 从该提交重新构建并部署到
+`C:\CommonTools\smartdns-x86_64-pc-windows-msvc`，部署前备份
+`smartdns.exe.bak-20261204-before-c74d4fb`，当前进程 PID 115080。
+
+live verify 结果：
+
+- `/api/version` 返回 `0.13.9`，`version` marker 为 `Commit: c74d4fb+local`。
+- `/api/system/status`、`/api/stats`、`/api/config/options`、`/api/nameservers`
+  均 200；`/api/domain-sets` 返回 2 个订阅（AWAvenue 977 条、GOODBYEADS
+  121898 条）。
+- DoH JSON 查询 `example.com` 返回 `AD=false`、`CD=false`，与 PR #6 的头部
+  映射修复一致。
+- `doubleclick.net` 与 AWAvenue 独有域名 `8le8le.com` 都返回 `0.0.0.0` / `::`。
+- 14:39 启动轮次：AWAvenue 14:39:15.656 刷新完成即 reload，14:39:16.427
+  完成；GOODBYEADS 14:39:20.877 完成后再补一次 reload。慢订阅不再拖住
+  已就绪的规则。
+
+知识收尾：`AGENTS.md`、`CHANGELOG.md`、`docs/TEST-MATRIX.md` 与本报告已同步
+当前提交、测试数、覆盖率和部署状态。工作区只删除了 `webui/out/_next/` 下一个
+空目录（Next 构建残留），无未跟踪文件。
+
+仍为 pending / out-of-scope：`bind-cert-key-pass` 未解密私钥、查询日志惰性
+收集需产品确认、Windows 服务未注册为开机自启、OpenRC 未在真实系统启停、
+WebUI 组件 DOM 渲染未自动化。这些是已知边界，不是本轮新发现的高/中问题。
