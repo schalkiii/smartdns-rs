@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+### test(api): 临时配置目录加进程内序号
+
+- 并行 API 用例的临时目录原来只用 pid + 100ns 时间戳，同一 tick 创建的两个
+  实例可能撞名，一个 Drop 会删掉另一个的配置文件，导致 CI 上
+  `GET /api/config/options` 偶发 500（os error 3）。加原子序号后本地连续
+  10 次 API 用例全过。
+
 ### fix(api): DoH JSON 的 AD/CD 使用真实 DNS 头部
 
 - `DnsResponse` 之前把 `AD` 映射成 authoritative、把 `CD` 硬编码为 `true`，

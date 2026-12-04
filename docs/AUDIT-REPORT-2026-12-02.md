@@ -289,3 +289,17 @@ PR #5 部署后 live verify 发现：`AWAvenue` 缓存 13:21:22 已写好，但
 重试的语义不变。
 
 其余六个维度未发现新的高/中严重度问题；本次改动不改变测试计数和覆盖率。
+
+## 十二、复查记录（2026-12-04，PR #8）
+
+PR #7 合并后 main 的 Windows Test 偶发失败：`GET /api/config/options` 返回
+500，底层是 `std::fs::read_to_string` 的 os error 3（找不到路径）。
+
+定位到测试夹具的临时目录命名：`smartdns-api-test-{pid}-{nanos}`。并行用例在
+Windows 的 100ns 时钟粒度下可能拿到同一个 nanos，两个 `TestApi` 共用目录；
+先结束的用例 `Drop` 删除目录后，另一个用例读配置就失败。加进程内原子序号后
+目录名唯一，本地连续跑 10 次 API 用例全过，PR CI 全绿，main CI（Test、
+Performance、WebUI Build）也全绿。
+
+本次只改测试代码，不影响 release 二进制行为；部署仍使用 `988ef4c` 构建。
+其余六个维度未发现新的高/中严重度问题。
