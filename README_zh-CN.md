@@ -241,7 +241,8 @@ sha256sum -c SHA256SUMS-<version>.txt
 
 _服务管理兼容所有系统：Windows 上调用
 [sc](<<https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/cc754599(v=ws.11)>
->)；MacOS 上调用 `launchctl` 或 `brew` ；Linux 上调用 `Systemd` 或 `OpenRc` 。_
+>)；MacOS 上调用 `launchctl` 或 `brew` ；Linux 上调用 `Systemd`、`OpenRC`
+或 sysvinit 。_
 
 ## 配置
 

@@ -65,6 +65,7 @@ mod tests {
     const DEBIAN_INITD: &str = include_str!("linux/initd/debian/files/etc/init.d/smartdns-rs");
     const OPENWRT_INITD: &str = include_str!("linux/initd/openwrt/files/etc/init.d/smartdns-rs");
     const OTHER_INITD: &str = include_str!("linux/initd/others/files/smartdns-rs");
+    const OPENRC_INITD: &str = include_str!("linux/openrc/files/etc/init.d/smartdns-rs");
 
     #[test]
     fn test_systemd_unit_has_expected_service_definition() {
@@ -82,6 +83,7 @@ mod tests {
             ("debian", DEBIAN_INITD),
             ("openwrt", OPENWRT_INITD),
             ("others", OTHER_INITD),
+            ("openrc", OPENRC_INITD),
         ] {
             assert!(
                 script.contains("/usr/sbin/smartdns"),
@@ -112,5 +114,17 @@ mod tests {
         assert_eq!(OTHER_INITD.lines().next(), Some("#!/bin/sh"));
         assert!(OTHER_INITD.contains("SMARTDNS=/usr/sbin/smartdns"));
         assert!(OTHER_INITD.contains("$SMARTDNS \"$SMART_DNS_OPTS\""));
+    }
+
+    #[test]
+    fn test_openrc_script_has_expected_service_definition() {
+        assert_eq!(OPENRC_INITD.lines().next(), Some("#!/sbin/openrc-run"));
+        assert!(OPENRC_INITD.contains("command=\"/usr/sbin/smartdns\""));
+        assert!(OPENRC_INITD.contains(
+            "command_args=\"run -c /etc/smartdns/smartdns.conf -p /var/run/smartdns.pid\""
+        ));
+        assert!(OPENRC_INITD.contains("command_background=true"));
+        assert!(OPENRC_INITD.contains("pidfile=\"/var/run/smartdns.pid\""));
+        assert!(OPENRC_INITD.contains("depend()"));
     }
 }

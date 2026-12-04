@@ -8,6 +8,15 @@
 
 ## [Unreleased]
 
+### feat(service): 支持 OpenRC
+
+- 新增 OpenRC 服务定义：安装 `/etc/init.d/smartdns-rs`，用 `rc-update add`
+  注册到 `default`，用 `rc-service` 启停、重启和查状态。
+- 检测顺序为 systemd → OpenRC → sysvinit；OpenRC 也使用 `/etc/init.d`，
+  必须排在通用 sysvinit 之前，否则会被误判。
+- 新增 OpenRC 脚本静态快照测试，锁定 `openrc-run` 解释器、二进制路径、配置
+  路径、pid 文件和后台启动参数。
+
 ### test(service): 补 Linux 服务模板快照
 
 - systemd unit 与三份 initd 脚本新增 3 个跨平台静态快照用例，锁定

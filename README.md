@@ -323,8 +323,8 @@ required._
 
 _Service management is compatible with all systems, call
 [sc](<<https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/cc754599(v=ws.11)>
->) on Windows; call `launchctl` or `brew` on MacOS; call `Systemd` or `OpenRc`
-on Linux._
+>) on Windows; call `launchctl` or `brew` on MacOS; call `Systemd`, `OpenRC`
+or sysvinit on Linux._
 
 ## Configuration
 

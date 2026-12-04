@@ -7,9 +7,8 @@
 
 ## 服务管理器
 
-- [x] systemd / sysvinit（Linux）、launchctl（macOS）、sc（Windows）
-- [ ] OpenRC
-- [ ] Procd（OpenWrt）
+- [x] systemd / sysvinit / OpenRC（Linux）、launchctl（macOS）、sc（Windows）
+- [x] Procd（OpenWrt）；由 OpenWrt 的 initd 脚本使用 procd
 
 ## 配置指令
 
