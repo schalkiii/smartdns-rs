@@ -78,6 +78,7 @@ import {
 } from "@/lib/api";
 import { formatUptime, formatTimestamp } from "@/lib/utils";
 import { formatAxisTick, formatChartValue } from "@/lib/format";
+import { buildChartSeries } from "@/lib/chart";
 import { ApexOptions } from "apexcharts";
 
 const Chart = dynamic(() => import("react-apexcharts"), { ssr: false });
@@ -260,45 +261,8 @@ function OverviewTab() {
   const bgAvgTimeValue =
     stats != null ? `${stats.bg_avg_query_time_ms.toFixed(1)} ms` : "—";
 
-  // 快照点缺失时的兜底：耗时用瞬时累计均值，保证曲线首帧也有数值。
-  const historyPoints = stats?.history?.length
-    ? stats.history
-    : [
-        {
-          timestamp: 0,
-          total_queries: stats?.total_queries ?? 0,
-          cache_hits: stats?.cache_hits ?? 0,
-          interval_queries: 0,
-          avg_query_time_ms: stats?.avg_query_time_ms ?? 0,
-          cache_miss_avg_query_time_ms: stats?.cache_miss_avg_query_time_ms ?? 0,
-        },
-      ];
-
-  const chartSeries = [
-    {
-      name: "总查询数",
-      data: historyPoints.map((p) => ({ x: p.timestamp * 1000, y: p.total_queries })),
-    },
-    {
-      name: "缓存命中",
-      data: historyPoints.map((p) => ({ x: p.timestamp * 1000, y: p.cache_hits })),
-    },
-    {
-      name: "区间查询量（独立刻度）",
-      data: historyPoints.map((p) => ({ x: p.timestamp * 1000, y: p.interval_queries })),
-    },
-    {
-      name: "平均耗时 (ms)",
-      data: historyPoints.map((p) => ({ x: p.timestamp * 1000, y: p.avg_query_time_ms })),
-    },
-    {
-      name: "上游耗时 (ms)",
-      data: historyPoints.map((p) => ({
-        x: p.timestamp * 1000,
-        y: p.cache_miss_avg_query_time_ms,
-      })),
-    },
-  ];
+  // 快照点缺失时的兜底与五条 series 的映射在 lib/chart.ts 里单测覆盖。
+  const chartSeries = buildChartSeries(stats);
 
   const chartOptions: ApexOptions = {
     chart: {

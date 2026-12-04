@@ -17,6 +17,15 @@
 - 新增 `tests/e2e_dns_test.rs`：启动真实 `smartdns run` 子进程和假 UDP 上游，
   覆盖缓存命中、`address` 拦截不访问上游、`max-query-limit` 回 REFUSED。
 
+### test(webui): 趋势图数据转换覆盖并接入 npm test
+
+- dashboard 的五条趋势 series 组装抽到 `webui/src/lib/chart.ts`，
+  `chart.test.ts` 覆盖历史映射、空历史兜底、stats 为空和输入不可变。
+- `webui` 使用 Node 内置 `node:test`，`npm test` 共 15 例通过；
+  `web-ui.yml` 的 Node 升到 22，并在构建前执行 `npm test`。
+- `api.test.ts` 覆盖 GET/POST/DELETE/PUT 的成功与空响应、错误正文/状态码
+  回退，以及查询日志参数拼接。
+
 ### fix(adblock): 拦截域名返回 NXDOMAIN，内置订阅刷新不再阻塞启动
 
 - `dns_mw_addr`：`#` 与 `0.0.0.0`/`::` 地址规则命中统一返回 NXDOMAIN 并标记

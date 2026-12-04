@@ -7,10 +7,10 @@
 
 | 项 | 当前值 |
 | :--- | :--- |
-| 分支 | `feat/domain-set-cache` |
-| HEAD | `035a8f0`，另有未提交的 e2e 与调度修复 |
+| 分支 | `feat/domain-set-cache`（`df72e9b` 后继续开发） |
 | 全量命令 | `cargo test --workspace` |
 | 结果 | 426 个非 e2e 用例 + 2 个 e2e，全部通过；12 个联网用例 ignored |
+| WebUI 单测 | 15 例通过（`npm test`，node:test；`format.ts`、`chart.ts`、`api.ts`） |
 | 门禁 | `cargo fmt --check`、`cargo clippy --all-targets`、markdownlint |
 
 ## 分层
@@ -31,7 +31,8 @@
 
 ## 已知缺口
 
-- T-3：WebUI 无测试框架（需先选型 vitest）。
+- T-3：WebUI 已用 Node 内置 node:test 覆盖 `format.ts`、`chart.ts`、`api.ts`；
+  组件交互仍未覆盖；`npm test` 已进 WebUI CI。
 - T-4：`src/service/` 的服务文件与安装项无快照测试。
 - A-2：查询日志仍常开；惰性收集涉及产品语义，未动。
 - Linux 门控代码（nftset/ipset）在 Windows 上编译不到，需 Linux CI 或

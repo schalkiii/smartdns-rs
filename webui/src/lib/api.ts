@@ -1,60 +1,84 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 
-async function apiGet<T>(path: string): Promise<T> {
-  const res = await fetch(path);
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(detail || `API error: ${res.status} ${res.statusText}`);
-  }
-  return res.json();
+export type FetchLike = typeof fetch;
+
+async function apiError(res: Response): Promise<string> {
+  const detail = await res.text().catch(() => "");
+  return detail || `API error: ${res.status} ${res.statusText}`;
 }
 
-async function apiPost<T>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: body ? JSON.stringify(body) : undefined,
-  });
+async function request<T>(
+  path: string,
+  init: RequestInit | undefined,
+  emptyStatuses: readonly number[],
+  fetchImpl: FetchLike
+): Promise<T> {
+  const res = await fetchImpl(path, init);
   if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(detail || `API error: ${res.status} ${res.statusText}`);
+    throw new Error(await apiError(res));
   }
-  if (res.status === 201 || res.status === 204) {
+  if (emptyStatuses.includes(res.status)) {
     return undefined as T;
   }
-  return res.json();
+  return res.json() as Promise<T>;
 }
 
-async function apiDelete<T>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method: "DELETE",
-    headers: { "Content-Type": "application/json" },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(detail || `API error: ${res.status} ${res.statusText}`);
-  }
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  return res.json();
+export async function apiGet<T>(
+  path: string,
+  fetchImpl: FetchLike = fetch
+): Promise<T> {
+  return request<T>(path, undefined, [], fetchImpl);
 }
 
-async function apiPut<T>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(detail || `API error: ${res.status} ${res.statusText}`);
-  }
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  return res.json();
+export async function apiPost<T>(
+  path: string,
+  body?: unknown,
+  fetchImpl: FetchLike = fetch
+): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    },
+    [201, 204],
+    fetchImpl
+  );
+}
+
+export async function apiDelete<T>(
+  path: string,
+  body?: unknown,
+  fetchImpl: FetchLike = fetch
+): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    },
+    [204],
+    fetchImpl
+  );
+}
+
+export async function apiPut<T>(
+  path: string,
+  body?: unknown,
+  fetchImpl: FetchLike = fetch
+): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    },
+    [204],
+    fetchImpl
+  );
 }
 
 export interface StatsSnapshot {
@@ -175,6 +199,18 @@ export interface QueryLogParams {
   domain?: string;
   client?: string;
   qtype?: string;
+}
+
+export function buildQueryLogPath(params: QueryLogParams = {}): string {
+  const { limit, offset, domain, client, qtype } = params;
+  const query = new URLSearchParams();
+  if (limit != null) query.set("limit", String(limit));
+  if (offset != null) query.set("offset", String(offset));
+  if (domain) query.set("domain", domain);
+  if (client) query.set("client", client);
+  if (qtype) query.set("qtype", qtype);
+  const qs = query.toString();
+  return `/api/query-log${qs ? `?${qs}` : ""}`;
 }
 
 export interface NameCount {
@@ -371,18 +407,10 @@ export function useNameservers() {
 
 export function useQueryLog(params: QueryLogParams = {}, autoRefresh = true) {
   const { limit, offset, domain, client, qtype } = params;
-  const query = new URLSearchParams();
-  if (limit != null) query.set("limit", String(limit));
-  if (offset != null) query.set("offset", String(offset));
-  if (domain) query.set("domain", domain);
-  if (client) query.set("client", client);
-  if (qtype) query.set("qtype", qtype);
-  const qs = query.toString();
 
   return useQuery({
     queryKey: ["query-log", limit, offset, domain, client, qtype, autoRefresh],
-    queryFn: () =>
-      apiGet<QueryLogResponse>(`/api/query-log${qs ? `?${qs}` : ""}`),
+    queryFn: () => apiGet<QueryLogResponse>(buildQueryLogPath(params)),
     refetchInterval: autoRefresh ? 5000 : false,
   });
 }

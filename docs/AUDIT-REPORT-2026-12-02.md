@@ -12,11 +12,12 @@
 | :--- | :--- |
 | Rust 源文件 | 167 个，32,870 行（`src/`） |
 | 集成测试文件 | 1 个（`tests/e2e_dns_test.rs`；审计时的影子测试已删除） |
-| WebUI 源码 | 15 个文件（`webui/src/`），`webui/out/` 有 49 个入库构建产物 |
+| WebUI 源码 | 17 个文件（`webui/src/`），`webui/out/` 有 40 个入库构建产物 |
 | 文档 | `docs/` 12 份 Markdown（2026-12-04）+ 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
 | CI 工作流 | `build.yml`、`nightly.yml`、`nightly-macos.yml`、`test.yml`、`perf.yml`、`web-ui.yml`、`version.yml`、`wfcleanup.yml` |
 | 测试基线（审计时） | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
 | 测试基线（当前） | 426 + 2 e2e passed / 12 ignored（2026-12-04，见 `TEST-MATRIX.md`） |
+| WebUI 单测（当前） | 15 个通过（`npm test`，node:test；format/chart/api） |
 
 ### 1.2 结构
 
@@ -40,7 +41,9 @@
 - 单元测试集中在各文件末尾；`src/app.rs`、`src/dns_conf.rs`、
   `src/dns_mw_cache.rs`、`src/dnsmasq.rs` 覆盖较厚。
 - 文档与 C 版对齐做得细：`docs/port-gap-analysis.md` 逐条记录 114 条 C 指令的移植状态与启用写法。
-- 主要短板：网络/策略类路径（`dns_mw_ns.rs`）此前几乎没有单测；`tests/` 端到端回归只剩 1 个文件；WebUI 无测试框架。
+- 主要短板：网络/策略类路径（`dns_mw_ns.rs`）此前几乎没有单测；`tests/`
+  端到端回归只剩 1 个文件；WebUI 测试刚起步（node:test 覆盖 format/chart/api
+  15 例，组件仍未覆盖）。
 
 ## 二、问题清单
 
@@ -84,7 +87,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | T-1 | `src/dns_mw_ns.rs` | 771 行、全项目最复杂的策略逻辑（FirstPing / FastestIp / FastestResponse / most_frequent_ip）只有 1 个联网 `#[ignore]` 测试 | 高 | 策略回归只能靠线上表现发现 | 已修（9 个纯函数单测） |
 | T-2 | `tests/stats_test.rs`、`tests/cache_prefetch_test.rs` | 影子实现：自定义 `StatsCounter` / `PrefetchConfig`+`ExponentialBackoff`+`PrefetchRateLimiter`，不复用真实 crate（后者在 `src/` 里根本没有对应类型），改坏真实现测试仍绿 | 中 | 虚假的安全感 | 已修（两个文件都删除；真实逻辑单测在 `app.rs`，prefetch 堆键另有 3 个单测） |
-| T-3 | `webui/src/` | 无测试框架，组件与数据转换零覆盖 | 中 | 前端回归靠手点 | 另立专项（需先选型 vitest，本轮不动前端） |
+| T-3 | `webui/src/` | WebUI 测试刚起步：node:test 已覆盖 `format.ts`、`chart.ts`、`api.ts` 15 例，组件仍为零覆盖 | 中 | 前端回归仍主要靠手点 | 部分完成（2026-12-04：node:test + chart/api；CI 已跑 `npm test`；剩余组件） |
 | T-4 | `src/service/` | 服务定义、安装项、命令拼装无单测 | 低 | 平台差异靠人工验证 | 已知接受（Linux 专属代码需真机/容器验证；Windows 上无法编译覆盖） |
 | T-5 | `tests/` | 端到端链路（UDP 收包 → 缓存 → 假上游 → 应答）无测试文件 | 中 | 调度/限流/中间件顺序缺回归 | 已修（`tests/e2e_dns_test.rs`，2026-12-04） |
 | T-8 | `wire::connection_provider_tests` | 信号量并发用例直接抢进程级全局许可，并行用例会短暂占用，`try_acquire` 随机失败 | 中 | 推送/CI 随机红（2026-12-02 实际踩到） | 已修（改用独立实例验证同一并发上限） |
@@ -134,7 +137,7 @@
 | ID | 做法 | 涉及文件 | 验证方式 | 优先级 | 并行性 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | A-2 | 查询日志惰性化：仅在 WebUI 查询日志被访问时收集；Top 统计改用计数器而非保存全量条目 | `src/dns_mw_audit.rs`、`src/api/query_log.rs`、`src/api/stats.rs` | 压测前后 QPS 对比；Top 域名结果与旧版一致 | P2（剩余部分需产品决策） | 串行 |
-| T-3 | WebUI 引入 vitest + testing-library，先覆盖 `api.ts` 与趋势图数据转换 | `webui/package.json`、`webui/src/**` | `npm test` 进 CI | P2 | 可并行 |
+| T-3 | WebUI 测试：继续用现有 node:test（不引入 vitest），下一步覆盖组件交互 | `webui/src/lib/*.test.ts`、`webui/src/app/**` | `npm test` 已进 WebUI CI | P2（剩余组件） | 可并行 |
 | T-4 | 为 `initd`/`systemd` 的服务文件内容与 `Installer` 项做快照测试 | `src/service/linux/*/mod.rs` | `cargo test service` | P2 | 可并行 |
 | D-6 | 补 `docs/CI.md`：job 拓扑、pin 升级流程、nightly 失败排查 | `docs/CI.md`、`AGENTS.md` | 文档评审 | P3 | 可并行 |
 
@@ -150,7 +153,7 @@
 `affected_files` 汇总（并行门禁输入）：
 
 - A-2：`src/dns_mw_audit.rs`、`src/api/query_log.rs`、`src/api/stats.rs`、`src/app.rs`
-- T-3：`webui/package.json`、`webui/src/api.ts`、`webui/src/components/*`
+- T-3：`webui/src/lib/chart.ts`、`webui/src/lib/api.ts`、`webui/src/lib/*.test.ts`、`webui/src/app/**`
 - T-4：`src/service/linux/initd/mod.rs`、`src/service/linux/systemd/mod.rs`、`src/service/service_manager.rs`
 - D-6：`docs/CI.md`、`AGENTS.md`
 
@@ -181,7 +184,7 @@ Windows 的 `contrib/perf/run_perf_suite.py` 用 Python 客户端，单机上限
 1. `bind-cert-key-pass` 仍只解析不解密（`docs/port-gap-analysis.md` §22.9），加密私钥需先手工解密。
 2. OpenRC / Procd 服务管理器未实现（`TODO.md`），当前只支持 systemd / sysvinit。
 3. A-2 的剩余部分（查询日志惰性收集）会改变 WebUI「打开面板就能看到最近查询」的语义，属于产品决策，需确认后再动。
-4. T-3 需要引入前端测试依赖（vitest），会增加 `webui` 的安装体积，另立专项。
+4. T-3 已确定用 Node 内置 `node:test`，不再引入 vitest；`api.ts` 已覆盖，剩余工作是补组件交互，不增加前端依赖。
 
 ## 七、后续进展（2026-12-04）
 
@@ -191,3 +194,8 @@ Windows 的 `contrib/perf/run_perf_suite.py` 用 Python 客户端，单机上限
 - 该用例顺带暴露并修复：调度循环阻塞在 `recv_many` 时，上一批已完成的请求
   不会归还 `active_queries`，低上限下下一批请求会被误拒。现在收到新批次后
   先回收已完成任务，再计入本批请求。
+- T-3 部分完成：dashboard 的五条趋势 series 组装抽到
+  `webui/src/lib/chart.ts`，由 `chart.test.ts` 覆盖历史映射、空历史兜底、
+  stats 为空和输入不可变；`api.test.ts` 覆盖请求封装与查询参数；加上原有
+  `format.test.ts`，`npm test` 共 15 例通过。`web-ui.yml` 的 Node 升到 22，
+  并在构建前跑 `npm test`。剩余组件交互覆盖。
