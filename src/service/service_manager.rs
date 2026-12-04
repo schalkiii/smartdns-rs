@@ -27,6 +27,11 @@ impl ServiceDefinition {
             commands,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn commands(&self) -> &ServiceCommands {
+        &self.commands
+    }
 }
 
 #[derive(Debug)]

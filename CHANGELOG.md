@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+### fix(service): 覆盖安装内容时截断旧文件并补安装器测试
+
+- `Installer` 写内嵌内容时补 `truncate(true)`：目标文件原来的内容比新内容长
+  时，旧尾部不会再残留；默认配置和服务文件覆盖场景因此不会写出脏数据。
+- 新增 7 个跨平台安装器用例，覆盖 `Backup`、`Preserve`、`Keep`、
+  `RemoveIfEmpty` 和覆盖写截断；Windows 服务定义补 1 个命令快照用例。
+
 ### fix(scheduler): 空闲期完成的请求及时归还 active_queries
 
 - 调度循环阻塞在 `recv_many` 时不会执行 `reap_tasks`，上一批已完成的任务仍

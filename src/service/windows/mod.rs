@@ -102,3 +102,51 @@ pub(super) fn create_service_definition() -> ServiceDefinition {
 
     ServiceDefinition::new(crate::NAME.to_string(), installer, commands)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_service_definition_commands() {
+        let definition = create_service_definition();
+        let commands = definition.commands();
+
+        let install = commands.install.as_ref().expect("install command");
+        assert_eq!(install.program, std::path::PathBuf::from("sc.exe"));
+        assert_eq!(install.args[0], OsString::from("create"));
+        assert_eq!(install.args[1], OsString::from(SERVICE_NAME));
+        assert!(install.args.contains(&OsString::from("auto")));
+        assert!(install.args.contains(&OsString::from("binpath=")));
+
+        let bin_path = install
+            .args
+            .iter()
+            .find(|arg| arg.to_string_lossy().contains("smartdns.exe"))
+            .expect("service binary path");
+        let bin_path = bin_path.to_string_lossy();
+        assert!(bin_path.contains(" run "));
+        assert!(bin_path.contains(CONF_PATH));
+        assert!(bin_path.contains("--ws7642ea814a90496daaa54f2820254f12"));
+
+        let uninstall = commands.uninstall.as_ref().expect("uninstall command");
+        assert_eq!(
+            uninstall.args,
+            vec![OsString::from("delete"), OsString::from(SERVICE_NAME)]
+        );
+
+        assert_eq!(
+            commands.start.args,
+            vec![OsString::from("start"), OsString::from(SERVICE_NAME)]
+        );
+        assert_eq!(
+            commands.stop.args,
+            vec![OsString::from("stop"), OsString::from(SERVICE_NAME)]
+        );
+        assert!(commands.restart.is_none());
+
+        let status = commands.status.as_ref().expect("status command");
+        assert_eq!(status.program, std::path::PathBuf::from("cmd.exe"));
+        assert!(status.args[1].to_string_lossy().contains("sc query"));
+    }
+}

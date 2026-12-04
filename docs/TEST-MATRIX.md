@@ -7,9 +7,9 @@
 
 | 项 | 当前值 |
 | :--- | :--- |
-| 分支 | `feat/domain-set-cache`（`df72e9b` 后继续开发） |
+| 分支 | `feat/domain-set-cache` |
 | 全量命令 | `cargo test --workspace` |
-| 结果 | 426 个非 e2e 用例 + 2 个 e2e，全部通过；12 个联网用例 ignored |
+| 结果 | 433 个非 e2e 用例 + 2 个 e2e，全部通过；12 个联网用例 ignored |
 | WebUI 单测 | 15 例通过（`npm test`，node:test；`format.ts`、`chart.ts`、`api.ts`） |
 | 门禁 | `cargo fmt --check`、`cargo clippy --all-targets`、markdownlint |
 
@@ -33,7 +33,8 @@
 
 - T-3：WebUI 已用 Node 内置 node:test 覆盖 `format.ts`、`chart.ts`、`api.ts`；
   组件交互仍未覆盖；`npm test` 已进 WebUI CI。
-- T-4：`src/service/` 的服务文件与安装项无快照测试。
+- T-4：`Installer` 的安装/卸载策略已有 7 个跨平台用例，Windows 服务定义命令
+  有 1 个用例；`initd`/`systemd` 服务文件内容仍缺 Linux 侧快照测试。
 - A-2：查询日志仍常开；惰性收集涉及产品语义，未动。
 - Linux 门控代码（nftset/ipset）在 Windows 上编译不到，需 Linux CI 或
   临时去门控验证。
