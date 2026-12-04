@@ -4,10 +4,11 @@
   格式规则列表（`||domain^`、`@@||domain^`、`##cosmetic`、hosts 格式等），用于 DNS 层拦截。
 > 日期：2026-11-11
 >
-> 现状（2026-12-03）：本文方案已落地。当前行为与这份评估稿不同：
+> 现状（2026-12-04）：本文方案已落地。当前行为与这份评估稿不同：
 > `address .../#` 返回 NXDOMAIN（不再返回 SOA 空应答，也不再把 0.0.0.0/:: 发给客户端）；
-> HTTP 订阅在启动阶段只读 `data/domain-sets/<name>.txt` 缓存，监听器起来后按
-> `interval` 后台刷新并热重载。历史设计保留，现役行为以 README / AGENTS.md / CHANGELOG 为准。
+> HTTP 订阅在启动阶段只读本地缓存（`<data-dir>/domain-sets`，未配置 `data-dir` 时为
+> `<配置文件目录>/data/domain-sets`），监听器起来后每条订阅按自己的 `interval`
+> 后台刷新并热重载。历史设计保留，现役行为以 README / AGENTS.md / CHANGELOG 为准。
 
 ## 一、结论（先行）
 
@@ -76,8 +77,10 @@ domain-set -type adblock -name my-adblock -url https://example.org/easylist.txt
 
 ### 3. 运行时（dns_conf.rs）
 
-- 启动时只读 `data/domain-sets` 缓存，不发起 HTTP；监听器起来后由 `app.rs` 的
-  `spawn_domain_set_refresher` 按 `interval` 后台刷新并热重载（2026-12-03 已实现）。
+- 启动时只读本地缓存（`<data-dir>/domain-sets`，未配置 `data-dir` 时为
+  `<配置文件目录>/data/domain-sets`），不发起 HTTP；监听器起来后由 `app.rs` 的
+  `spawn_domain_set_refresher` 按每条订阅自己的 `interval` 后台刷新并热重载
+  （2026-12-03 已实现，2026-12-04 改为独立周期）。
 
 ### 4. 匹配路径（零改动或极小改动）
 

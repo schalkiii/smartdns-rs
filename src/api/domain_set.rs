@@ -215,33 +215,8 @@ async fn update(
     };
 
     // 与 create 路径同强度校验：非法 URL 显式报 400，杜绝静默 fallback 旧值
-    let new_url = match input.url.as_deref() {
-        Some(u) => parse_subscription_url(u)?,
-        None => match old {
-            DomainSetProvider::Http(h) => h.url.clone(),
-            // file provider 不存在 url 字段；update 语义只对 http 订阅开放
-            DomainSetProvider::File(_) => {
-                return Err(ApiError::BadRequest(format!(
-                    "domain-set '{}' is a file provider, url update not supported",
-                    input.name
-                )));
-            }
-        },
-    };
-
-    let new_provider = match old {
-        DomainSetProvider::File(f) => DomainSetProvider::File(DomainSetFileProvider {
-            name: new_name.clone(),
-            file: f.file.clone(),
-            content_type: f.content_type.clone(),
-        }),
-        DomainSetProvider::Http(h) => DomainSetProvider::Http(DomainSetHttpProvider {
-            name: new_name.clone(),
-            url: new_url,
-            interval: input.interval.unwrap_or(h.interval),
-            content_type: h.content_type.clone(),
-        }),
-    };
+    let new_provider =
+        build_updated_provider(old, new_name.clone(), input.url.as_deref(), input.interval)?;
 
     config[idx] = ConfigLine::Config {
         config: ConfigItem::DomainSetProvider(new_provider),
@@ -359,6 +334,48 @@ async fn stats(State(state): State<Arc<ServeState>>) -> Json<AdblockStats> {
 }
 
 // ---------- helpers ----------
+
+fn build_updated_provider(
+    old: &DomainSetProvider,
+    new_name: String,
+    url: Option<&str>,
+    interval: Option<Option<usize>>,
+) -> Result<DomainSetProvider, ApiError> {
+    match old {
+        DomainSetProvider::File(f) => {
+            // file provider 没有 url 字段；rename-only 更新必须放行，
+            // 只有显式传 url 时才拒绝，避免把改名误判成改订阅地址。
+            if url.is_some() {
+                return Err(ApiError::BadRequest(format!(
+                    "domain-set '{}' is a file provider, url update not supported",
+                    old.name()
+                )));
+            }
+            // interval 只属于 http 订阅；显式给数值时拒绝，避免静默丢弃用户输入。
+            // 显式 null 仍视为 no-op，兼容 UI 统一提交的 payload。
+            if matches!(interval, Some(Some(_))) {
+                return Err(ApiError::BadRequest(format!(
+                    "domain-set '{}' is a file provider, interval update not supported",
+                    old.name()
+                )));
+            }
+            Ok(DomainSetProvider::File(DomainSetFileProvider {
+                name: new_name,
+                file: f.file.clone(),
+                content_type: f.content_type.clone(),
+            }))
+        }
+        DomainSetProvider::Http(h) => Ok(DomainSetProvider::Http(DomainSetHttpProvider {
+            name: new_name,
+            url: match url {
+                Some(u) => parse_subscription_url(u)?,
+                None => h.url.clone(),
+            },
+            interval: interval.unwrap_or(h.interval),
+            content_type: h.content_type.clone(),
+        })),
+    }
+}
 
 fn build_provider(input: &CreateDomainSet) -> Result<DomainSetProvider, ApiError> {
     validate_name(&input.name)?;
@@ -650,6 +667,38 @@ mod tests {
     /// - Some(Some(n)) → 设为新值
     ///
     /// 通过 serde_json 直接驱动反序列化，锁定 wire 协议语义。
+    #[test]
+    fn test_update_file_provider_allows_rename_without_url() {
+        let old = DomainSetProvider::File(DomainSetFileProvider {
+            name: "old".into(),
+            file: "/tmp/list.txt".into(),
+            content_type: DomainSetContentType::List,
+        });
+
+        let updated = build_updated_provider(&old, "renamed".into(), None, None).unwrap();
+        let DomainSetProvider::File(f) = updated else {
+            panic!("expected file provider");
+        };
+        assert_eq!(f.name, "renamed");
+        assert_eq!(f.file, std::path::PathBuf::from("/tmp/list.txt"));
+        assert_eq!(f.content_type, DomainSetContentType::List);
+
+        // 显式改 url 仍然拒绝，避免把 file provider 静默改成 http provider
+        assert!(
+            build_updated_provider(
+                &old,
+                "renamed".into(),
+                Some("https://example.com/a.txt"),
+                None
+            )
+            .is_err()
+        );
+
+        // interval 只对 http 有意义：显式数值拒绝，显式 null 兼容 no-op
+        assert!(build_updated_provider(&old, "renamed".into(), None, Some(Some(60))).is_err());
+        assert!(build_updated_provider(&old, "renamed".into(), None, Some(None)).is_ok());
+    }
+
     #[test]
     fn test_update_interval_double_option_semantics() {
         let json = r#"{"name": "ads", "interval": null}"#;

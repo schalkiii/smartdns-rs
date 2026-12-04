@@ -10,8 +10,8 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{self, Read},
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    io::{self, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
@@ -158,13 +158,35 @@ struct ServerProcess {
 
 impl ServerProcess {
     fn start(extra_conf: &str) -> io::Result<(Self, FakeUpstream, u16)> {
+        let (server, fake, port, _) = Self::start_inner(extra_conf, false)?;
+        Ok((server, fake, port))
+    }
+
+    fn start_with_http(extra_conf: &str) -> io::Result<(Self, FakeUpstream, u16, u16)> {
+        let (server, fake, port, http_port) = Self::start_inner(extra_conf, true)?;
+        Ok((server, fake, port, http_port.expect("http port enabled")))
+    }
+
+    fn start_inner(
+        extra_conf: &str,
+        with_http: bool,
+    ) -> io::Result<(Self, FakeUpstream, u16, Option<u16>)> {
         let fake = FakeUpstream::start()?;
         let port = free_udp_port()?;
+        let http_port = if with_http {
+            Some(free_tcp_port()?)
+        } else {
+            None
+        };
         let dir = temp_dir();
         fs::create_dir_all(&dir)?;
 
+        let http_conf = http_port
+            .map(|p| format!("bind-http 127.0.0.1:{p}\n"))
+            .unwrap_or_default();
         let conf = format!(
             "bind 127.0.0.1:{port}\n\
+             {http_conf}\
              server 127.0.0.1:{}\n\
              cache-size 4096\n\
              response-mode fastest-response\n\
@@ -185,7 +207,7 @@ impl ServerProcess {
 
         let mut server = Self { child, dir };
         server.wait_until_ready(port)?;
-        Ok((server, fake, port))
+        Ok((server, fake, port, http_port))
     }
 
     fn wait_until_ready(&mut self, port: u16) -> io::Result<()> {
@@ -234,6 +256,47 @@ fn temp_dir() -> PathBuf {
 fn free_udp_port() -> io::Result<u16> {
     let socket = UdpSocket::bind("127.0.0.1:0")?;
     Ok(socket.local_addr()?.port())
+}
+
+fn free_tcp_port() -> io::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn http_get(port: u16, path: &str) -> io::Result<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(QUERY_TIMEOUT))?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )?;
+
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP body"))?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status"))?;
+    Ok((status, body.to_string()))
+}
+
+fn wait_for_http(port: u16) -> io::Result<()> {
+    let deadline = Instant::now() + SERVER_START_TIMEOUT;
+    while Instant::now() < deadline {
+        if http_get(port, "/api/version").is_ok_and(|(status, _)| status == 200) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "smartdns HTTP API did not answer within 10s",
+    ))
 }
 
 fn make_query(name: &str) -> Message {
@@ -322,6 +385,87 @@ fn refused_when_active_queries_exceed_limit() -> io::Result<()> {
     assert_eq!(first_a(&slow), Some(Ipv4Addr::new(192, 0, 2, 20)));
     assert_eq!(fake.count("slow.example."), 1);
     assert_eq!(fake.count("second.example."), 0);
+
+    drop(server);
+    Ok(())
+}
+
+/// HTTP API 的真实装配回归：路由、状态注入和查询日志/统计联动。
+///
+/// 单元测试能覆盖 handler 的纯逻辑，但 `routes()` 的 merge、`bind-http`
+/// 监听器启动和 `ServeState` 注入只有跑真实进程才会暴露。
+#[test]
+fn http_api_exposes_live_state() -> io::Result<()> {
+    let (server, _fake, dns_port, http_port) =
+        ServerProcess::start_with_http("address /blocked.example/#\n")?;
+    wait_for_http(http_port)?;
+
+    let answer = query(dns_port, "cache.example.", QUERY_TIMEOUT)?;
+    assert_eq!(answer.response_code(), ResponseCode::NoError);
+    assert_eq!(first_a(&answer), Some(Ipv4Addr::new(192, 0, 2, 10)));
+
+    for path in [
+        "/api/system/status",
+        "/api/stats",
+        "/api/stats/top-domains",
+        "/api/stats/clients",
+        "/api/stats/query-types",
+        "/api/nameservers",
+        "/api/caches",
+        "/api/caches/config",
+        "/api/addresses",
+        "/api/forwards",
+        "/api/domain-sets",
+        "/api/adblock/stats",
+        "/api/audits/config",
+        "/api/logs/config",
+        "/api/listeners",
+        "/api/config",
+        "/api/config/options",
+        "/api/config/lines?family=server",
+        "/api/query-log",
+    ] {
+        let (status, body) = http_get(http_port, path)?;
+        assert_eq!(status, 200, "GET {path} returned body: {body}");
+        assert!(
+            body.trim_start().starts_with('{') || body.trim_start().starts_with('['),
+            "GET {path} did not return JSON: {body}"
+        );
+    }
+
+    let (status, body) = http_get(http_port, "/api/version")?;
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("0.13."),
+        "version endpoint should expose the build version, got {body}"
+    );
+
+    let (_, body) = http_get(http_port, "/api/stats")?;
+    let stats: serde_json::Value = serde_json::from_str(&body).map_err(io::Error::other)?;
+    assert!(
+        stats["total_queries"].as_u64().unwrap_or_default() >= 1,
+        "stats should count the DNS query, got {body}"
+    );
+
+    let (_, body) = http_get(http_port, "/api/query-log?domain=cache.example")?;
+    let log: serde_json::Value = serde_json::from_str(&body).map_err(io::Error::other)?;
+    let entries = log["data"].as_array().expect("query-log data array");
+    assert!(
+        entries.iter().any(|entry| {
+            entry["domain"]
+                .as_str()
+                .is_some_and(|domain| domain == "cache.example.")
+        }),
+        "query-log should contain the resolved domain, got {body}"
+    );
+
+    let (_, body) = http_get(http_port, "/api/stats/top-domains")?;
+    let top: serde_json::Value = serde_json::from_str(&body).map_err(io::Error::other)?;
+    assert!(
+        top.as_array()
+            .is_some_and(|items| items.iter().any(|item| item["name"] == "cache.example.")),
+        "top-domains should rank the resolved domain, got {body}"
+    );
 
     drop(server);
     Ok(())

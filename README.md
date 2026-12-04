@@ -375,10 +375,13 @@ domain-set -type adblock -name ads -url https://example.org/easylist.txt -interv
 address /domain-set:ads/#
 ```
 
-HTTP subscriptions only read the local cache at `data/domain-sets/<name>.txt`
-during startup, so they never block startup. After the listeners are up, the
-smallest `-interval` drives a background refresh and hot reload; a failed
-refresh keeps the previous cache.
+HTTP subscriptions only read the local cache during startup, so they never block
+startup. The cache lives under `<data-dir>/domain-sets/` (or
+`<conf-dir>/data/domain-sets/` when `data-dir` is unset), not relative to the
+process working directory. After the listeners are up, each subscription
+refreshes on its own `-interval` (default 86400 seconds, minimum 300) and
+hot-reloads; a failed refresh keeps the previous cache and retries within five
+minutes.
 
 For more advanced configurations, see the
 [C SmartDNS configuration guide](https://github.com/pymumu/smartdns/blob/doc/en/docs/configuration.md).
