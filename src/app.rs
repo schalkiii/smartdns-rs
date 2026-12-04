@@ -544,13 +544,23 @@ fn spawn_domain_set_refresher(runtime: &tokio::runtime::Runtime, app: Arc<App>) 
             next_due.retain(|name, _| active.contains(name));
             last_config.retain(|name, _| active.contains(name));
 
-            let mut successful = Vec::new();
-            for provider in due {
+            // 并发拉取：一条 3 MB 订阅串行下载会拖住其它订阅的规则生效。
+            // 每个 provider 的到期时间仍由 next_due 独立计算，并发不改变调度语义。
+            let refresh_tasks = due.into_iter().map(|provider| {
                 let name = provider.name.clone();
                 let provider_interval = domain_set_provider_interval(&provider);
                 let cache_dir = cache_dir.clone();
-                match tokio::task::spawn_blocking(move || provider.refresh_cache(&cache_dir)).await
-                {
+                async move {
+                    let result =
+                        tokio::task::spawn_blocking(move || provider.refresh_cache(&cache_dir))
+                            .await;
+                    (name, provider_interval, result)
+                }
+            });
+
+            let mut successful = Vec::new();
+            for (name, provider_interval, result) in refresh_tasks.join_all().await {
+                match result {
                     Ok(Ok(count)) => {
                         log::info!("domain-set {} refreshed: {} records", name, count);
                         successful.push((name, provider_interval));
