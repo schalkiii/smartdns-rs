@@ -7,11 +7,11 @@
 
 | 项 | 当前值 |
 | :--- | :--- |
-| 分支 | `main`（`cc01dc5` 起）；当前 PR #4 分支 `feat/domain-set-cache` |
+| 分支 | `main` @ `dacf901`；当前 PR #5 分支 `fix/domain-set-parallel-refresh` |
 | 全量命令 | `cargo test --workspace` |
-| 结果 | 461 个非 e2e 用例：449 passed / 12 ignored；另 3 个 e2e 全通过（2026-12-04） |
-| Linux 交叉验证 | WSL Ubuntu + Rust 1.100.0：`cargo test --workspace` 通过；444 passed / 12 ignored + 3 e2e（平台专属用例数量不同） |
-| 覆盖率 | WSL `cargo llvm-cov --workspace`：Regions 69.20% / Functions 70.03% / Lines 71.08%（2026-12-04） |
+| 结果 | 464 个非 e2e 用例：452 passed / 12 ignored；另 3 个 e2e 全通过（2026-12-04） |
+| Linux 交叉验证 | WSL Ubuntu + Rust 1.100.0：`cargo llvm-cov --workspace` 全量通过（含新增 API 用例） |
+| 覆盖率 | WSL `cargo llvm-cov --workspace`：Regions 70.02% / Functions 70.82% / Lines 71.94%（2026-12-04） |
 | WebUI 单测 | 22 例通过（`npm test`，node:test；`format.ts`、`chart.ts`、`api.ts`、`dashboard-forms.ts`） |
 | 门禁 | `cargo fmt --check`、`cargo clippy --all-targets`、markdownlint |
 
@@ -30,8 +30,9 @@
   REFUSED；同时回归空闲期 `active_queries` 归还。真实进程另起 `bind-http`
   监听器，验证主要 WebUI API 路由、查询日志和统计联动。
 - `src/api/mod.rs` 的进程内 router 用例直接覆盖 GET 列表接口、缓存刷新、
-  address 新增/重复/删除、domain-set 新增/改名/删除与热加载；它弥补了 e2e
-  子进程不计入 llvm-cov 的缺口。
+  address 新增/重复/删除、domain-set 新增/改名/删除与热加载；另覆盖 DoH 的
+  JSON/wire 请求与非法域名、dashboard 静态资源回退、查询日志过滤与分页。
+  它弥补了 e2e 子进程不计入 llvm-cov 的缺口。
 - 调度、限流、缓存、domain-set 改动后至少跑
   `cargo test --test e2e_dns_test`，再跑全量。
 
@@ -49,22 +50,34 @@
 
 ## 覆盖率缺口（2026-12-04）
 
-总量：WSL `cargo llvm-cov --workspace --summary-only`，Regions 69.20% /
-Functions 70.03% / Lines 71.08%（20821 行中 6021 行未覆盖）。
+总量：WSL `cargo llvm-cov --workspace --summary-only`，Regions 70.02% /
+Functions 70.82% / Lines 71.94%（20971 行中 5885 行未覆盖）。
 
 | 模块 | 行覆盖 | 未覆盖行 | 主要缺口 / 下一步 |
 | :--- | ---: | ---: | :--- |
 | `dns_client.rs` | 52.72% | 383 | 本地 UDP 用例已覆盖成功应答、SERVFAIL 熔断、组内最快应答；`DnsClient::lookup` 的多组路由、TCP/DoT 失败回退和超时分支仍未覆盖 |
-| `app.rs` | 43.57% | 483 | 直接 router 用例已覆盖 reload/调度入口；`serve` 主循环、后台任务回收、缓存预热分支仍未覆盖 |
-| `server/mod.rs` | 28.57% | 155 | 监听器启动/关闭、协议组合和错误分支未覆盖；UDP/TCP 数据面已在 `server/{udp,tcp}.rs` 与 e2e 覆盖 |
+| `app.rs` | 43.17% | 491 | 直接 router 用例已覆盖 reload/调度入口；`serve` 主循环、后台任务回收、缓存预热分支仍未覆盖 |
+| `server/mod.rs` | 32.26% | 147 | 监听器启动/关闭、协议组合和错误分支未覆盖；UDP/TCP 数据面已在 `server/{udp,tcp}.rs` 与 e2e 覆盖 |
 | `dns_mw_ns.rs` | 25.53% | 350 | 策略选择主路径仍依赖联网 `#[ignore]`；缺 `FastestResponse`/`FirstPing`/`most_frequent_ip` 的端到端中间件用例 |
 | `resolver.rs` | 37.54% | 188 | 系统解析器探测、失败回退和并发合并分支未覆盖 |
-| `api/serve_dns.rs` | 2.83% | 103 | `serve-dns` 调试接口没有进程内用例；需要构造 DNS 请求体并注入假 `DnsHandle` |
 | `api/nameserver.rs` | 61.73% | 31 | 已覆盖列表；新增/删除/重复名称的错误分支未覆盖 |
-| `api/query_log.rs` | 54.29% | 16 | 过滤参数组合和空环边界未覆盖 |
 
-下一轮优先补 `server/mod.rs` 的进程内启动/关闭用例和 `dns_mw_ns.rs` 的
-`FastestResponse` 中间件用例；`api/serve_dns.rs` 需要先确认调试接口的请求格式，
-暂不盲写。
+已完成：`api/serve_dns.rs` 行覆盖从 2.83% 升到 83.96%，`api/web_ui.rs`
+10.34% → 93.10%，`api/query_log.rs` 54.29% → 94.29%。
+
+## Golden 交付门槛（2026-12-04 起）
+
+本项目把以下条件作为可交付基线，任一不满足不得标记 golden：
+
+- `cargo fmt --check`、`cargo clippy --all-targets` 零警告。
+- Windows `cargo test --workspace` 全绿；WSL `cargo llvm-cov --workspace`
+  全绿（同时作为 Linux 交叉验证）。
+- 覆盖率不低于 Regions 70% / Functions 70% / Lines 71%；当前为
+  70.02% / 70.82% / 71.94%，留出的余量很小，新增代码必须自带用例。
+- `tests/e2e_dns_test.rs` 3 例全过，覆盖缓存命中、address 拦截和
+  `max-query-limit`。
+- 审计无高/中严重度问题；低覆盖模块被改动时必须补对应用例，不能整体拉低。
+- release 部署后完成 live verify：`/api/version`、`/api/system/status`、
+  `/api/domain-sets`、普通 DNS 查询和 adblock 拦截均符合预期。
 
 完整问题清单与验收方式见 `docs/AUDIT-REPORT-2026-12-02.md`。

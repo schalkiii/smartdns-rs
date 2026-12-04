@@ -8,6 +8,23 @@
 
 ## [Unreleased]
 
+### fix(domain-set): 并发拉取到期订阅
+
+- 多个 HTTP 订阅同时到期时改为 `join_all` 并发下载，避免 3 MB 的
+  `GOODBYEADS` 把 977 条的 `AWAvenue` 规则生效时间拖后约 80 秒；整批完成后
+  仍只 reload 一次，`next_due` 继续按每个 provider 独立计算。
+- 失败重试和 reload 失败 5 秒后重试的语义不变。
+
+### test(api): 覆盖 DoH、dashboard 与查询日志
+
+- 进程内 router 新增 DoH 用例：JSON 查询、wire 请求、非法域名 500；
+  `api/serve_dns.rs` 行覆盖 2.83% → 83.96%。
+- 新增 dashboard 静态资源与回退用例、`/dashboard/` 307 重定向；
+  `api/web_ui.rs` 行覆盖 10.34% → 93.10%。
+- 新增查询日志过滤与分页用例；`api/query_log.rs` 行覆盖 54.29% → 94.29%。
+- `cargo test --workspace` 为 452 passed / 12 ignored + 3 e2e；WSL llvm-cov
+  为 Regions 70.02% / Functions 70.82% / Lines 71.94%。
+
 ### fix(domain-set): 独立刷新周期、缓存路径与订阅解析加固
 
 - 刷新调度从“所有订阅按全局最小 interval 一起拉”改为每个 HTTP 订阅按自己的
