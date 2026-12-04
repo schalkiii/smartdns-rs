@@ -190,7 +190,8 @@ disable_icmp_ping = []                                            # 无 ICMP 权
   再编译 Rust——本地忘记重建在 CI 不会暴露，但发布的包与本地行为可能不一致。
 
 - 前端单测用 Node 内置 `node:test`：`cd webui && npm test`（需 Node 22+，
-  当前覆盖 `format.ts`、`chart.ts`、`api.ts`）。改 `webui/src/lib` 的纯函数时先补用例。
+  当前覆盖 `format.ts`、`chart.ts`、`api.ts`、`dashboard-forms.ts`）。改
+  `webui/src/lib` 的纯函数时先补用例。
 
 - Next.js 16 默认 Turbopack。`layout.tsx` 不允许导出非标准生命周期函数
   （自定义 hook 抽到独立文件）。`--webpack` 旗标可用但非默认。

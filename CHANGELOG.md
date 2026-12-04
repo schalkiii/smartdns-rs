@@ -8,6 +8,15 @@
 
 ## [Unreleased]
 
+### test(webui): 覆盖 dashboard 表单请求体与订阅统计
+
+- 新增 `webui/src/lib/dashboard-forms.ts`，把配置行新增/编辑/删除和
+  domain-set 新增/编辑的请求体归一化、订阅规则数汇总抽成纯函数。
+- `ConfigLinesEditor`、`AdblockTab` 改用这些函数，提交时继续 trim 值、
+  空注释转 `null`、非数字更新间隔转 `null`。
+- `dashboard-forms.test.ts` 新增 7 例；`npm test` 共 22 例通过，仍不引入 DOM
+  测试依赖。
+
 ### test(ping): 让最快地址选择用例不依赖 ICMP 和外网
 
 - `test_ping_fatest` 原来用 `127.0.0.1` ICMP 和公网 TCP 地址；WSL 等没有
