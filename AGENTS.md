@@ -543,6 +543,9 @@ cd docker && docker build -t smartdns .
 
 ## Release & Packaging
 
+CI 的 job 拓扑、工具链 pin 升级步骤和常见失败排查见 `docs/CI.md`；本节保留
+发布策略和不可回退的约束。
+
 Releases are produced entirely by `.github/workflows/build.yml` (reusable;
   called by
 `version.yml`for tagged releases and by`nightly.yml` for nightly artifacts).

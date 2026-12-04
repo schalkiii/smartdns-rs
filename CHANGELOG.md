@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+### docs(ci): 补工作流拓扑与排查手册
+
+- 新增 `docs/CI.md`：记录 Test/WebUI/Performance/Nightly/Version/Build 的触发
+  与职责、reusable build 的四段拓扑和权限、Rust/Node pin 升级流程，以及
+  macOS runner cancelled、release 缺资产、crates.io publish 失败等排查方法。
+- `AGENTS.md` 的发布段和 `docs/README.md` 索引加入口，避免 CI 操作只靠记忆。
+
 ### fix(service): 覆盖安装内容时截断旧文件并补安装器测试
 
 - `Installer` 写内嵌内容时补 `truncate(true)`：目标文件原来的内容比新内容长

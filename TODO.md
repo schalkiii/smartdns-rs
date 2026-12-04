@@ -26,6 +26,6 @@
   `initd`/`systemd` 服务文件内容仍需 Linux 侧快照测试
 - [ ] A-2：查询日志惰性收集（会改变「打开面板即可看最近查询」的语义，
   需先确认产品行为）
-- [ ] D-6：补 `docs/CI.md`（job 拓扑、工具链 pin 升级、nightly 排查）
+- [x] D-6：补 `docs/CI.md`（job 拓扑、工具链 pin 升级、nightly 排查）
 
 T-5 已完成，见 `tests/e2e_dns_test.rs`；其余已修项不再回填到本文件。
