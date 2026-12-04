@@ -16,9 +16,9 @@
 
 ### fix(domain-set): 并发拉取到期订阅
 
-- 多个 HTTP 订阅同时到期时改为 `join_all` 并发下载，避免 3 MB 的
-  `GOODBYEADS` 把 977 条的 `AWAvenue` 规则生效时间拖后约 80 秒；整批完成后
-  仍只 reload 一次，`next_due` 继续按每个 provider 独立计算。
+- 多个 HTTP 订阅同时到期时改为 `FuturesUnordered` 并发下载；首个成功项立即
+  reload，后到的成功项在批末补一次 reload。3 MB 的 `GOODBYEADS` 即使超时，
+  也不会再把已刷新完成的 `AWAvenue` 规则拖到重试结束才生效。
 - 失败重试和 reload 失败 5 秒后重试的语义不变。
 
 ### test(api): 覆盖 DoH、dashboard 与查询日志
