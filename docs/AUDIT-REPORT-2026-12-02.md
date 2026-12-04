@@ -361,7 +361,8 @@ WebUI 组件 DOM 渲染未自动化。这些是已知边界，不是本轮新发
 
 - 新增 `domain_key()` 去掉域名末尾根点（根域 `.` 保持为 `.`）。
 - 新增 `client_key()` 把 `IP:端口` 解析成 IP；IPv6 的 `[addr]:port` 同样
-  归并，非 SocketAddr 文本原样保留。
+  归并，IPv4 映射的 IPv6（`::ffff:127.0.0.1`）进一步归并到 IPv4，非
+  SocketAddr 文本原样保留。
 - `/api/adblock/stats`、`/api/stats/top-domains`、`/api/stats/clients` 全部
   改用上述键。
 - 新增 3 个单元测试（根点、IPv4/IPv6 客户端、聚合去重），e2e 的
