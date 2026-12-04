@@ -111,11 +111,12 @@ pub(crate) fn domain_key(domain: &str) -> String {
 }
 
 /// 客户端统计按 IP 聚合，不按 `IP:端口` 拆分；同一客户端换源端口不应
-/// 在排行榜里出现多次。非 SocketAddr 文本原样保留。
+/// 在排行榜里出现多次。IPv4 映射的 IPv6 地址（`::ffff:127.0.0.1`）归并到
+/// IPv4，否则同一台机器会因监听协议不同被拆成两条。非 SocketAddr 文本原样保留。
 pub(crate) fn client_key(client: &str) -> String {
     client
         .parse::<std::net::SocketAddr>()
-        .map(|addr| addr.ip().to_string())
+        .map(|addr| addr.ip().to_canonical().to_string())
         .unwrap_or_else(|_| client.to_string())
 }
 
@@ -256,7 +257,8 @@ mod tests {
     fn test_client_key_groups_by_ip_not_ephemeral_port() {
         assert_eq!(client_key("127.0.0.1:43319"), "127.0.0.1");
         assert_eq!(client_key("127.0.0.1:21409"), "127.0.0.1");
-        assert_eq!(client_key("[::ffff:127.0.0.1]:62713"), "::ffff:127.0.0.1");
+        assert_eq!(client_key("[::ffff:127.0.0.1]:62713"), "127.0.0.1");
+        assert_eq!(client_key("[::1]:62713"), "::1");
         assert_eq!(client_key("not-a-socket"), "not-a-socket");
     }
 
@@ -265,7 +267,7 @@ mod tests {
         let ring = Arc::new(Mutex::new(VecDeque::from([
             entry("8le8le.com.", "127.0.0.1:1000", "A", 0.0),
             entry("8le8le.com", "127.0.0.1:2000", "A", 0.0),
-            entry("8le8le.com.", "127.0.0.1:3000", "A", 0.0),
+            entry("8le8le.com.", "[::ffff:127.0.0.1]:3000", "A", 0.0),
         ])));
 
         let domains = aggregate(&ring, |e| Some(domain_key(&e.domain)));
