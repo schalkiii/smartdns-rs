@@ -532,7 +532,25 @@ cd docker && docker build -t smartdns .
   下编译，Windows 上的
 `cargo check`/`cargo test` **不会**检查它们。`dns_mw_ipset` 的模块声明本身不带门控
 （`src/main.rs`），但 ipset CLI 下发路径在 `#[cfg(target_os = "linux")]` 分支里
-（`src/dns_mw_ipset.rs:47,85`），Windows 同样检不到。改动这两处时，推送前先把 `src/main.rs` 里
+（`src/dns_mw_ipset.rs:47,85`），Windows 同样检不到。
+
+改动这些模块时，优先在本机 WSL Ubuntu 里做 Linux 验证（已装 Rust 1.100.0，
+target 目录放 `/tmp` 避免污染仓库）：
+
+```shell
+wsl -e bash -lc 'cd /mnt/d/workspace/samrtdns-rs && \
+  CARGO_TARGET_DIR=/tmp/smartdns-target ~/.cargo/bin/cargo check --bin smartdns'
+wsl -e bash -lc 'cd /mnt/d/workspace/samrtdns-rs && \
+  CARGO_TARGET_DIR=/tmp/smartdns-target ~/.cargo/bin/cargo clippy --all-targets -- -D warnings'
+wsl -e bash -lc 'cd /mnt/d/workspace/samrtdns-rs && \
+  CARGO_TARGET_DIR=/tmp/smartdns-target ~/.cargo/bin/cargo test --workspace'
+```
+
+⚠️ Linux 构建会运行 `build.rs` 的 bindgen，把 `src/ffi/nftset_sys.rs` 重写成
+单行未格式化版本；提交前用 `git checkout -- src/ffi/nftset_sys.rs` 恢复仓库里的
+格式化版本，否则 `cargo fmt --check` 会报这个生成文件。
+
+WSL 不可用时，才退回旧办法：把 `src/main.rs` 里
 `mod dns_mw_nftset;`与`src/ffi/mod.rs`里`mod nftset_sys;`/`pub mod nftset;`
   的
 `#[cfg(all(feature = "nft", target_os = "linux"))]`临时去掉，并把`dns_mw_ipset.rs` 的

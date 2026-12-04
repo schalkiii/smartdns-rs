@@ -10,6 +10,7 @@
 | 分支 | `feat/domain-set-cache` |
 | 全量命令 | `cargo test --workspace` |
 | 结果 | 437 个非 e2e 用例（另 12 个联网用例 ignored）+ 2 个 e2e，全部通过 |
+| Linux 交叉验证 | WSL Ubuntu + Rust 1.100.0：`cargo check --bin smartdns`、`cargo clippy --all-targets -- -D warnings`、`cargo test --workspace` 全通过；432 passed / 12 ignored + 2 e2e（平台专属用例数量不同） |
 | WebUI 单测 | 15 例通过（`npm test`，node:test；`format.ts`、`chart.ts`、`api.ts`） |
 | 门禁 | `cargo fmt --check`、`cargo clippy --all-targets`、markdownlint |
 
@@ -35,7 +36,7 @@
   组件交互仍未覆盖；`npm test` 已进 WebUI CI。
 - T-4：`Installer` 的安装/卸载策略已有 7 个跨平台用例，Windows 服务定义命令
   有 1 个用例；systemd unit、三份 initd 脚本和 OpenRC 脚本已有 4 个跨平台
-  静态快照用例。Linux 命令拼装仍只能靠 Linux CI 编译验证。
+  静态快照用例。Linux 专属模块已在 WSL 做过 check/clippy/test 验证。
 - A-2：查询日志仍常开；惰性收集涉及产品语义，未动。
 - Linux 门控代码（nftset/ipset）在 Windows 上编译不到，需 Linux CI 或
   临时去门控验证。

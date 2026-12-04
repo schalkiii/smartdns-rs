@@ -89,7 +89,7 @@
 | T-1 | `src/dns_mw_ns.rs` | 771 行、全项目最复杂的策略逻辑（FirstPing / FastestIp / FastestResponse / most_frequent_ip）只有 1 个联网 `#[ignore]` 测试 | 高 | 策略回归只能靠线上表现发现 | 已修（9 个纯函数单测） |
 | T-2 | `tests/stats_test.rs`、`tests/cache_prefetch_test.rs` | 影子实现：自定义 `StatsCounter` / `PrefetchConfig`+`ExponentialBackoff`+`PrefetchRateLimiter`，不复用真实 crate（后者在 `src/` 里根本没有对应类型），改坏真实现测试仍绿 | 中 | 虚假的安全感 | 已修（两个文件都删除；真实逻辑单测在 `app.rs`，prefetch 堆键另有 3 个单测） |
 | T-3 | `webui/src/` | WebUI 测试刚起步：node:test 已覆盖 `format.ts`、`chart.ts`、`api.ts` 15 例，组件仍为零覆盖 | 中 | 前端回归仍主要靠手点 | 部分完成（2026-12-04：node:test + chart/api；CI 已跑 `npm test`；剩余组件） |
-| T-4 | `src/service/` | 服务定义、安装项、命令拼装原无单测 | 低 | 平台差异靠人工验证 | 已修（2026-12-04：`Installer` 7 例、Windows 服务定义 1 例、Linux 服务模板 4 例；Linux 命令拼装仍由 Linux CI 编译验证） |
+| T-4 | `src/service/` | 服务定义、安装项、命令拼装原无单测 | 低 | 平台差异靠人工验证 | 已修（2026-12-04：`Installer` 7 例、Windows 服务定义 1 例、Linux 服务模板 4 例；Linux 已用 WSL 全量 check/clippy/test 验证） |
 | T-5 | `tests/` | 端到端链路（UDP 收包 → 缓存 → 假上游 → 应答）无测试文件 | 中 | 调度/限流/中间件顺序缺回归 | 已修（`tests/e2e_dns_test.rs`，2026-12-04） |
 | T-8 | `wire::connection_provider_tests` | 信号量并发用例直接抢进程级全局许可，并行用例会短暂占用，`try_acquire` 随机失败 | 中 | 推送/CI 随机红（2026-12-02 实际踩到） | 已修（改用独立实例验证同一并发上限） |
 
@@ -142,7 +142,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | A-2 | 查询日志惰性化：仅在 WebUI 查询日志被访问时收集；Top 统计改用计数器而非保存全量条目 | `src/dns_mw_audit.rs`、`src/api/query_log.rs`、`src/api/stats.rs` | 压测前后 QPS 对比；Top 域名结果与旧版一致 | P2（剩余部分需产品决策） | 串行 |
 | T-3 | WebUI 测试：继续用现有 node:test（不引入 vitest），下一步覆盖组件交互 | `webui/src/lib/*.test.ts`、`webui/src/app/**` | `npm test` 已进 WebUI CI | P2（剩余组件） | 可并行 |
-| T-4 | ~~为 `initd`/`systemd` 的服务文件内容补快照测试~~ 已完成；Linux 命令拼装由 Linux CI 编译验证 | `src/service/mod.rs` | `cargo test service::tests`：4 passed | 已关闭 | — |
+| T-4 | ~~为 `initd`/`systemd` 的服务文件内容补快照测试~~ 已完成；Linux 全量已在 WSL 验证 | `src/service/mod.rs` | `cargo test service::tests`：4 passed；WSL `cargo test --workspace`：432 passed | 已关闭 | — |
 
 ## 四、优先级与并行性
 
@@ -166,6 +166,9 @@ cargo fmt --all -- --check                       exit 0
 cargo clippy --all-targets -- -D warnings        exit 0（零 warning）
 cargo test --workspace                           437 passed / 0 failed / 12 ignored
 cargo test --test e2e_dns_test                    2 passed / 0 failed
+WSL: cargo check --bin smartdns                  exit 0（Linux 目标）
+WSL: cargo clippy --all-targets -- -D warnings   exit 0（Linux 目标）
+WSL: cargo test --workspace                      432 passed / 0 failed / 12 ignored
 python -c "yaml.safe_load(...)"                  8 个 workflow + composite action 全部通过
 ```
 
@@ -208,8 +211,9 @@ Windows 的 `contrib/perf/run_perf_suite.py` 用 Python 客户端，单机上限
   systemd unit、三份 initd 脚本和 OpenRC 脚本新增 4 个跨平台静态快照用例，
   锁定 `/usr/sbin/smartdns`、`/var/run/smartdns.pid` 和各发行版入口。覆盖写
   旧文件较长时曾残留尾部，已用回归用例锁定并改为 `truncate(true)`。Linux
-  命令拼装仍由 Linux CI 编译验证。当前全量为 437 个非 e2e + 2 个 e2e 通过，
-  12 个联网用例 ignored。
+  专属模块已在 WSL 用 Rust 1.100.0 跑过 `cargo check`、`cargo clippy
+  --all-targets` 和 `cargo test --workspace`，432 passed / 12 ignored。当前
+  Windows 全量为 437 个非 e2e + 2 个 e2e 通过。
 - D-6 完成：新增 `docs/CI.md`，记录各 workflow 的触发/职责、reusable build
   四段拓扑与权限、Rust/Node pin 升级流程，以及 macOS runner cancelled、
   release 缺资产、crates.io publish 失败和 WebUI 产物过期的排查方法。

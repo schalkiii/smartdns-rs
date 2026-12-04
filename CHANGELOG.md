@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+### test(ping): 让最快地址选择用例不依赖 ICMP 和外网
+
+- `test_ping_fatest` 原来用 `127.0.0.1` ICMP 和公网 TCP 地址；WSL 等没有
+  ICMP 权限的环境会先完成公网 TCP，断言随机失败。
+- 改为一个本机监听端口加一个绑定后释放的端口，只断言可连接端点被选中，
+  Windows 和 WSL 都能稳定通过。
+
 ### feat(service): 支持 OpenRC
 
 - 新增 OpenRC 服务定义：安装 `/etc/init.d/smartdns-rs`，用 `rc-update add`
