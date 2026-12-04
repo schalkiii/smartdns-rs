@@ -424,6 +424,211 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_config_options_update_and_validation() {
+        let api = TestApi::new();
+
+        let (status, body) = api.get("/api/config/options").await;
+        assert_eq!(status, StatusCode::OK, "read options: {body}");
+        let options: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(options["values"]["cache-size"], "16");
+
+        let (status, body) = api
+            .request(
+                Method::PUT,
+                "/api/config/options",
+                Some(serde_json::json!({"options": {"cache-size": "64"}})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "update cache-size: {body}");
+        let options: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(options["values"]["cache-size"], "64");
+        assert!(
+            std::fs::read_to_string(api.path("smartdns.conf"))
+                .unwrap()
+                .contains("cache-size 64")
+        );
+
+        // 别名写回规范键；响应里不应同时出现别名。
+        let (status, body) = api
+            .request(
+                Method::PUT,
+                "/api/config/options",
+                Some(serde_json::json!({"options": {"response": "fastest-response"}})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "alias update: {body}");
+        let options: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(options["values"]["response-mode"], "fastest-response");
+        assert!(options["values"].get("response").is_none());
+
+        for (payload, expected) in [
+            (
+                serde_json::json!({"options": {"cache-size": "not-a-number"}}),
+                "invalid configuration line",
+            ),
+            (
+                serde_json::json!({"options": {"cache-size": "64 # 注释"}}),
+                "must not contain '#'",
+            ),
+            (
+                serde_json::json!({"options": {"cache-size": ""}}),
+                "empty value",
+            ),
+            (
+                serde_json::json!({"options": {"not-an-option": "1"}}),
+                "unknown or non-scalar option",
+            ),
+        ] {
+            let (status, body) = api
+                .request(Method::PUT, "/api/config/options", Some(payload))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "invalid update: {body}");
+            assert!(
+                body.contains(expected),
+                "expected {expected:?} in error body: {body}"
+            );
+        }
+        assert!(
+            std::fs::read_to_string(api.path("smartdns.conf"))
+                .unwrap()
+                .contains("cache-size 64"),
+            "a rejected update must not touch the config file"
+        );
+
+        let (status, body) = api
+            .request(
+                Method::PUT,
+                "/api/config/options",
+                Some(serde_json::json!({"options": {"cache-size": null}})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "reset cache-size: {body}");
+        let options: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(options["values"].get("cache-size").is_none());
+        assert!(
+            !std::fs::read_to_string(api.path("smartdns.conf"))
+                .unwrap()
+                .lines()
+                .any(|line| line.trim_start().starts_with("cache-size"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_config_lines_add_update_delete_and_validation() {
+        let api = TestApi::new();
+
+        let (status, body) = api.get("/api/config/lines?family=server").await;
+        assert_eq!(status, StatusCode::OK, "read server lines: {body}");
+        let lines: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(lines["lines"].as_array().map(Vec::len), Some(1));
+        assert_eq!(lines["lines"][0]["index"], 0);
+        assert_eq!(lines["lines"][0]["value"], "127.0.0.1:9");
+
+        let (status, body) = api
+            .request(
+                Method::POST,
+                "/api/config/lines",
+                Some(serde_json::json!({
+                    "family": "server",
+                    "action": "add",
+                    "key": "server-udp",
+                    "value": "127.0.0.1:10",
+                    "comment": "secondary"
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "add server line: {body}");
+        let lines: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(lines["lines"].as_array().map(Vec::len), Some(2));
+        assert_eq!(lines["lines"][1]["key"], "server-udp");
+        assert_eq!(lines["lines"][1]["comment"], "secondary");
+        let added_index = lines["lines"][1]["index"].as_u64().unwrap();
+
+        let (status, body) = api
+            .request(
+                Method::POST,
+                "/api/config/lines",
+                Some(serde_json::json!({
+                    "family": "server",
+                    "action": "update",
+                    "key": "server",
+                    "value": "127.0.0.1:11",
+                    "index": 0,
+                    "comment": "primary"
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "update server line: {body}");
+        let lines: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(lines["lines"][0]["value"], "127.0.0.1:11");
+        assert_eq!(lines["lines"][0]["comment"], "primary");
+
+        let (status, body) = api
+            .request(
+                Method::POST,
+                "/api/config/lines",
+                Some(serde_json::json!({
+                    "family": "server",
+                    "action": "delete",
+                    "key": "server-udp",
+                    "index": added_index
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "delete server line: {body}");
+        let lines: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(lines["lines"].as_array().map(Vec::len), Some(1));
+
+        for (payload, expected_status, expected_body) in [
+            (
+                serde_json::json!({
+                    "family": "nope", "action": "add", "key": "server", "value": "127.0.0.1:12"
+                }),
+                StatusCode::BAD_REQUEST,
+                "unknown config line family",
+            ),
+            (
+                serde_json::json!({
+                    "family": "server", "action": "add", "key": "bind", "value": ":53"
+                }),
+                StatusCode::BAD_REQUEST,
+                "does not belong to family",
+            ),
+            (
+                serde_json::json!({
+                    "family": "server", "action": "add", "key": "server",
+                    "value": "127.0.0.1:12 # inline"
+                }),
+                StatusCode::BAD_REQUEST,
+                "invalid configuration line",
+            ),
+            (
+                serde_json::json!({
+                    "family": "server", "action": "update", "key": "server", "value": "127.0.0.1:12"
+                }),
+                StatusCode::BAD_REQUEST,
+                "index is required",
+            ),
+            (
+                serde_json::json!({
+                    "family": "server", "action": "delete", "key": "server", "index": 99
+                }),
+                StatusCode::NOT_FOUND,
+                "out of range",
+            ),
+        ] {
+            let (status, body) = api
+                .request(Method::POST, "/api/config/lines", Some(payload))
+                .await;
+            assert_eq!(status, expected_status, "invalid line edit: {body}");
+            assert!(
+                body.contains(expected_body),
+                "expected {expected_body:?} in error body: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_doh_json_wire_and_invalid_name() {
         use crate::libdns::proto::{
             op::{Message, Query},

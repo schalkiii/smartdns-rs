@@ -148,3 +148,55 @@ async fn nameservers(
 
     Json(servers.into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_label_covers_all_supported_transports() {
+        assert_eq!(protocol_label(&ProtocolConfig::Udp), "UDP");
+        assert_eq!(protocol_label(&ProtocolConfig::Tcp), "TCP");
+        assert_eq!(protocol_label(&ProtocolConfig::System), "System");
+        assert_eq!(
+            protocol_label(&ProtocolConfig::Dhcp { interface: None }),
+            "DHCP"
+        );
+        #[cfg(feature = "dns-over-tls")]
+        assert_eq!(protocol_label(&ProtocolConfig::Tls), "DoT");
+        #[cfg(feature = "dns-over-https")]
+        assert_eq!(
+            protocol_label(&ProtocolConfig::Https {
+                path: Arc::from("/dns-query"),
+                prefer: Default::default(),
+            }),
+            "DoH"
+        );
+        #[cfg(feature = "dns-over-quic")]
+        assert_eq!(protocol_label(&ProtocolConfig::Quic), "DoQ");
+        #[cfg(feature = "dns-over-h3")]
+        assert_eq!(
+            protocol_label(&ProtocolConfig::H3 {
+                path: Arc::from("/dns-query"),
+                disable_grease: false,
+            }),
+            "DoH3"
+        );
+    }
+
+    #[test]
+    fn avg_time_is_zero_before_any_query() {
+        let agg = Agg::default();
+        assert_eq!(agg.avg_time_ms(), 0.0);
+    }
+
+    #[test]
+    fn avg_time_is_total_time_per_query_in_milliseconds() {
+        let agg = Agg {
+            query: 4,
+            time_ns: 6_000_000,
+            ..Default::default()
+        };
+        assert_eq!(agg.avg_time_ms(), 1.5);
+    }
+}

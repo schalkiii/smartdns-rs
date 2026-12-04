@@ -303,3 +303,20 @@ Performance、WebUI Build）也全绿。
 
 本次只改测试代码，不影响 release 二进制行为；部署仍使用 `988ef4c` 构建。
 其余六个维度未发现新的高/中严重度问题。
+
+## 十三、复查记录（2026-12-04，PR #10）
+
+复查覆盖率时发现 Regions 已降到 69.96%，低于 golden 门槛的 70%。缺口集中在
+两个模块：
+
+- `api/config.rs` 71.69%：只测了 GET，PUT options 的校验失败分支和
+  `/config/lines` 的增删改都没覆盖；
+- `api/nameserver.rs` 61.73%：协议标签、平均耗时和运行期统计聚合未覆盖。
+
+新增 5 个用例（2 个配置 API、3 个上游辅助函数），覆盖合法更新、别名规范化、
+非法数值、空值、未知键、注释分隔符、增删改和四类错误请求。复查后
+`api/config.rs` 行覆盖 95.36%，`api/nameserver.rs` 83.48%，总量
+Regions 70.85% / Functions 71.31% / Lines 72.81%，回到门槛以上。
+
+未发现新的高/中严重度问题；测试只改 `src/api` 的 `#[cfg(test)]` 代码，
+不改变 release 行为。
