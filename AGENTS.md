@@ -189,6 +189,9 @@ disable_icmp_ping = []                                            # 无 ICMP 权
 - CI（`.github/workflows/web-ui.yml`）会重新构建前端并下载产物覆盖 `webui/out`
   再编译 Rust——本地忘记重建在 CI 不会暴露，但发布的包与本地行为可能不一致。
 
+- 前端单测用 Node 内置 `node:test`：`cd webui && npm test`（需 Node 22+，
+  当前覆盖 `format.ts`、`chart.ts`、`api.ts`）。改 `webui/src/lib` 的纯函数时先补用例。
+
 - Next.js 16 默认 Turbopack。`layout.tsx` 不允许导出非标准生命周期函数
   （自定义 hook 抽到独立文件）。`--webpack` 旗标可用但非默认。
 
@@ -801,16 +804,21 @@ Before submitting a PR/MR（**直接 push main 同样适用**——CI 对所有 
 
 ## Agent Guidelines
 
-### ⚠️ IMPORTANT: Git Commit Policy
+### Git Commit Policy（2026-12-04 更新）
 
-### Do NOT submit commits to the repository without explicit user review and
+用户已授权：开发达到交付质量并满足门禁即可直接 commit，不再要求逐次人工确认。
 
-  approval.
+提交前必须：
 
-When making changes:
+1. 只 stage 本次任务相关文件；检查 `git diff --staged`，不得夹带用户未提交的
+   改动、生成缓存或密钥。
+2. 通过对应门禁：Rust 改动跑 `cargo fmt --check && cargo clippy --all-targets
+   && cargo test --workspace`；前端改动跑 `cd webui && npm test && npm run
+   build` 并重建 `webui/out`；文档改动跑 markdownlint。
+3. commit message 遵循 Conventional Commits。
+4. 不直接提交 `main`；在功能分支提交，推送与合并按用户当次指令执行。
 
-1. Always **stage changes first** using `git add <files>`
-2. **DO NOT** run `git commit` without explicit user instruction
+门禁未过、写集不清或包含无关改动时继续修，不要用「先提交再说」绕过。
 
 ### ⚠️ IMPORTANT: Push 前必须过 cleanliness（CI 硬门槛）
 
@@ -832,23 +840,6 @@ CI 的 Rust 版本固定在 `.github/actions/setup/action.yml` 的 `rust_toolcha
 `unfulfilled_lint_expectations` 等新 lint，cleanliness 三个 job 一起变红，代码本身没改过。
 升级这个 pin 时，必须把新 lint 的修复放在同一个 PR 里，并在本地用同版本
 （`cargo +1.100.0 fmt --check && cargo +1.100.0 clippy --all-targets`）验证。
-
-1. Show the user what you've staged with `git diff --staged`
-2. Wait for user confirmation before committing
-3. Let the user review:
-   - Which files are modified
-   - What changes were made
-   - Whether the commit message is appropriate
-
-This policy ensures:
-
-- User maintains control over what gets committed
-- No unintended files or changes are committed
-- User can review commit messages and descriptions
-- Avoids accidental commits to wrong branches
-
-**Exception**: You may commit changes if explicitly instructed by the user after
-  they've reviewed the staged changes.
 
 ## XERJ (code search)
 
