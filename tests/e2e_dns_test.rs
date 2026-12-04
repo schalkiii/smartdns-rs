@@ -463,8 +463,8 @@ fn http_api_exposes_live_state() -> io::Result<()> {
     let top: serde_json::Value = serde_json::from_str(&body).map_err(io::Error::other)?;
     assert!(
         top.as_array()
-            .is_some_and(|items| items.iter().any(|item| item["name"] == "cache.example.")),
-        "top-domains should rank the resolved domain, got {body}"
+            .is_some_and(|items| items.iter().any(|item| item["name"] == "cache.example")),
+        "top-domains should rank the resolved domain without the DNS trailing dot, got {body}"
     );
 
     drop(server);

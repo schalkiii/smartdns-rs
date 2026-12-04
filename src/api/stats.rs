@@ -99,6 +99,26 @@ struct RankParams {
     limit: Option<usize>,
 }
 
+/// 查询日志里的域名通常带末尾点（DNS 规范形式），统计时去掉，
+/// 否则 `example.com` 与 `example.com.` 会被拆成两个排行项。
+pub(crate) fn domain_key(domain: &str) -> String {
+    let domain = domain.trim_end_matches('.');
+    if domain.is_empty() {
+        ".".to_string()
+    } else {
+        domain.to_string()
+    }
+}
+
+/// 客户端统计按 IP 聚合，不按 `IP:端口` 拆分；同一客户端换源端口不应
+/// 在排行榜里出现多次。非 SocketAddr 文本原样保留。
+pub(crate) fn client_key(client: &str) -> String {
+    client
+        .parse::<std::net::SocketAddr>()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| client.to_string())
+}
+
 /// 从 WebUI 查询日志环形缓冲聚合统计（最近 N 条，内存非持久化）。
 fn aggregate(
     ring: &Arc<Mutex<VecDeque<crate::dns_mw_audit::QueryLogEntry>>>,
@@ -137,7 +157,7 @@ async fn top_domains(
     Query(params): Query<RankParams>,
 ) -> Json<Vec<NameCount>> {
     let ring = state.app.query_log();
-    let mut v = aggregate(&ring, |e| Some(e.domain.clone()));
+    let mut v = aggregate(&ring, |e| Some(domain_key(&e.domain)));
     let limit = params.limit.unwrap_or(10).clamp(1, 100);
     v.truncate(limit);
     Json(v)
@@ -149,7 +169,7 @@ async fn clients(
     Query(params): Query<RankParams>,
 ) -> Json<Vec<NameCount>> {
     let ring = state.app.query_log();
-    let mut v = aggregate(&ring, |e| Some(e.client.clone()));
+    let mut v = aggregate(&ring, |e| Some(client_key(&e.client)));
     let limit = params.limit.unwrap_or(10).clamp(1, 100);
     v.truncate(limit);
     Json(v)
@@ -223,5 +243,39 @@ mod tests {
 
         let empty = Arc::new(Mutex::new(VecDeque::new()));
         assert!(aggregate(&empty, |e| Some(e.domain.clone())).is_empty());
+    }
+
+    #[test]
+    fn test_domain_key_strips_trailing_dot_without_turning_root_into_empty() {
+        assert_eq!(domain_key("8le8le.com."), "8le8le.com");
+        assert_eq!(domain_key("8le8le.com"), "8le8le.com");
+        assert_eq!(domain_key("."), ".");
+    }
+
+    #[test]
+    fn test_client_key_groups_by_ip_not_ephemeral_port() {
+        assert_eq!(client_key("127.0.0.1:43319"), "127.0.0.1");
+        assert_eq!(client_key("127.0.0.1:21409"), "127.0.0.1");
+        assert_eq!(client_key("[::ffff:127.0.0.1]:62713"), "::ffff:127.0.0.1");
+        assert_eq!(client_key("not-a-socket"), "not-a-socket");
+    }
+
+    #[test]
+    fn test_aggregate_merges_dotted_domains_and_client_ports() {
+        let ring = Arc::new(Mutex::new(VecDeque::from([
+            entry("8le8le.com.", "127.0.0.1:1000", "A", 0.0),
+            entry("8le8le.com", "127.0.0.1:2000", "A", 0.0),
+            entry("8le8le.com.", "127.0.0.1:3000", "A", 0.0),
+        ])));
+
+        let domains = aggregate(&ring, |e| Some(domain_key(&e.domain)));
+        assert_eq!(domains.len(), 1);
+        assert_eq!(domains[0].name, "8le8le.com");
+        assert_eq!(domains[0].count, 3);
+
+        let clients = aggregate(&ring, |e| Some(client_key(&e.client)));
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].name, "127.0.0.1");
+        assert_eq!(clients[0].count, 3);
     }
 }
