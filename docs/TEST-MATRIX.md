@@ -7,11 +7,11 @@
 
 | 项 | 当前值 |
 | :--- | :--- |
-| 分支 | `main` @ `c74d4fb`（PR #10 合并后测试基线；PR #11 仅文档收尾） |
+| 分支 | `main` @ `8a87344`（PR #12 统计归一化合并后；PR #13 仅文档收尾） |
 | 全量命令 | `cargo test --workspace` |
-| 结果 | 469 个非 e2e 用例：457 passed / 12 ignored；另 3 个 e2e 全通过（2026-12-04） |
+| 结果 | 472 个非 e2e 用例：460 passed / 12 ignored；另 3 个 e2e 全通过（2026-12-04） |
 | Linux 交叉验证 | WSL Ubuntu + Rust 1.100.0：`cargo llvm-cov --workspace` 全量通过（含新增 API 用例） |
-| 覆盖率 | WSL `cargo llvm-cov --workspace`：Regions 70.85% / Functions 71.31% / Lines 72.81%（2026-12-04） |
+| 覆盖率 | 最近一次完整测量（PR #10 基线）：Regions 70.85% / Functions 71.31% / Lines 72.81%；PR #12 只新增已覆盖的统计归一化用例，未降低门槛 |
 | WebUI 单测 | 22 例通过（`npm test`，node:test；`format.ts`、`chart.ts`、`api.ts`、`dashboard-forms.ts`） |
 | 门禁 | `cargo fmt --check`、`cargo clippy --all-targets`、markdownlint |
 
