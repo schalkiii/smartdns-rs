@@ -16,7 +16,7 @@
 | 文档 | `docs/` 13 份 Markdown（2026-12-04）+ 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
 | CI 工作流 | `build.yml`、`nightly.yml`、`nightly-macos.yml`、`test.yml`、`perf.yml`、`web-ui.yml`、`version.yml`、`wfcleanup.yml` |
 | 测试基线（审计时） | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
-| 测试基线（当前） | 469 个非 e2e：457 passed / 12 ignored + 3 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
+| 测试基线（当前） | 472 个非 e2e：460 passed / 12 ignored + 3 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
 | 覆盖率（当前） | Regions 70.85% / Functions 71.31% / Lines 72.81%（WSL `cargo llvm-cov --workspace`，2026-12-04） |
 | WebUI 单测（当前） | 22 个通过（`npm test`，node:test；format/chart/api/dashboard-forms） |
 
@@ -321,7 +321,7 @@ Regions 70.85% / Functions 71.31% / Lines 72.81%，回到门槛以上。
 未发现新的高/中严重度问题；测试只改 `src/api` 的 `#[cfg(test)]` 代码，
 不改变 release 行为。
 
-## 十四、最终交付与验收（2026-12-04）
+## 十四、交付与验收（PR #7/#8/#10 轮次，2026-12-04）
 
 PR #7（早刷新）、#8（测试临时目录撞名）、#10（配置编辑与上游标签覆盖）已合并，
 代码基线为 `c74d4fb`（PR #11 仅文档收尾）。release 从该提交重新构建并部署到
@@ -348,3 +348,31 @@ live verify 结果：
 仍为 pending / out-of-scope：`bind-cert-key-pass` 未解密私钥、查询日志惰性
 收集需产品确认、Windows 服务未注册为开机自启、OpenRC 未在真实系统启停、
 WebUI 组件 DOM 渲染未自动化。这些是已知边界，不是本轮新发现的高/中问题。
+
+## 十五、交付后复查：统计归一化（2026-12-04）
+
+第十四节记录的是 `c8a8790` 轮次。最终 live verify 时又发现一个展示层问题：
+`/api/adblock/stats` 的排行把 `8le8le.com` 与 DoH 查询产生的
+`8le8le.com.` 当成两个域名；客户端又按 `IP:端口` 拆分，同一客户端换一个
+源端口就多一条记录。`/api/stats/top-domains` 与 `/api/stats/clients` 有同样
+的键。
+
+修复只动统计聚合，不改 DNS 应答：
+
+- 新增 `domain_key()` 去掉域名末尾根点（根域 `.` 保持为 `.`）。
+- 新增 `client_key()` 把 `IP:端口` 解析成 IP；IPv6 的 `[addr]:port` 同样
+  归并，非 SocketAddr 文本原样保留。
+- `/api/adblock/stats`、`/api/stats/top-domains`、`/api/stats/clients` 全部
+  改用上述键。
+- 新增 3 个单元测试（根点、IPv4/IPv6 客户端、聚合去重），e2e 的
+  top-domains 断言改为无末尾点。
+
+顺带定性了之前怀疑的“DoH 与 UDP 拦截应答不一致”：用原始 UDP 报文查
+`8le8le.com`，smartdns 返回 `rcode=3`（NXDOMAIN）、`ancount=0`，与 DoH
+一致；`nslookup` 显示的 `0.0.0.0` 是它自身按端口探测时的旁路结果，不是
+smartdns 的应答。`doubleclick.net` 不在两份订阅的精确规则里，UDP 看到的
+`0.0.0.0` 来自上游 AdGuard Home，也不是本地 domain-set 命中。
+
+PR #12 所有 checks 通过，squash merge 为 `8a87344`。非 e2e 用例从 469 增至
+472（460 passed / 12 ignored），3 个 e2e 全通过。PR #13 只同步本报告与
+`TEST-MATRIX.md`，不改二进制。
