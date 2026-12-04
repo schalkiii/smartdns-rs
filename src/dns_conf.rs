@@ -643,6 +643,13 @@ impl RuntimeConfig {
         self.data_dir.as_deref()
     }
 
+    /// HTTP domain-set 缓存目录：优先 `data-dir/domain-sets`，否则
+    /// 配置文件目录下的 `data/domain-sets`。服务启动的工作目录可能是
+    /// System32 或 `/`，不能再用进程 CWD 拼相对路径。
+    pub fn domain_set_cache_dir(&self) -> PathBuf {
+        resolve_domain_set_cache_dir(self.data_dir.as_deref(), self.conf_dir.as_deref())
+    }
+
     /// local domain suffix, resolved through the mDNS server group
     #[inline]
     pub fn local_domain(&self) -> Option<&Name> {
@@ -1005,6 +1012,8 @@ impl RuntimeConfigBuilder {
         let mut domain_sets: HashMap<String, HashSet<WildcardName>> = HashMap::new();
         let mut allow_domain_map = crate::collections::DomainMap::new();
         let mut domain_set_stats: HashMap<String, DomainSetStat> = HashMap::new();
+        let domain_set_cache_dir =
+            resolve_domain_set_cache_dir(cfg.data_dir.as_deref(), conf_dir.as_deref());
 
         for (set_name, providers) in &cfg.domain_set_providers {
             let set = domain_sets.entry(set_name.to_string()).or_default();
@@ -1024,7 +1033,7 @@ impl RuntimeConfigBuilder {
                     crate::config::DomainSetContentType::Adblock => "adblock".to_string(),
                 };
 
-                match p.get_domain_set() {
+                match p.get_domain_set(&domain_set_cache_dir) {
                     Ok(s) => {
                         log::info!("DoaminSet load {} records into {}", s.len(), p.name());
                         stat.rule_count = s.len();
@@ -1036,7 +1045,7 @@ impl RuntimeConfigBuilder {
                     }
                 }
                 // adblock 例外集（@@||domain^）：拦截判断前查询，命中即放行
-                match p.get_allow_domain_set() {
+                match p.get_allow_domain_set(&domain_set_cache_dir) {
                     Ok(a) if !a.is_empty() => {
                         log::info!("DoaminSet load {} allow records into {}", a.len(), p.name());
                         stat.allow_count = a.len();
@@ -1306,7 +1315,7 @@ impl RuntimeConfigBuilder {
                 NftsetTimeoutEnable(v) => self.nftset_timeout_enable = Some(v),
                 NftsetDebug(v) => self.nftset_debug = Some(v),
                 SocketBuffSize(v) => self.socket_buff_size = Some(v),
-                DataDir(v) => self.data_dir = Some(self.resolve_filepath(v)),
+                DataDir(v) => self.data_dir = Some(self.resolve_dir(v)),
                 LocalDomain(v) => self.local_domain = v.0,
                 OdhcpdLeaseFile(v) => self.odhcpd_lease_file = Some(self.resolve_filepath(v)),
                 IpRule(v) => self.ip_rules.push(v),
@@ -1469,6 +1478,65 @@ impl RuntimeConfigBuilder {
         }
         path
     }
+
+    /// 目录路径解析：`data-dir ./data` 这类相对目录必须落到配置文件目录，
+    /// 不能留给进程 CWD（Windows 服务从 System32 启动时会把缓存写进系统目录）。
+    fn resolve_dir<P: AsRef<Path>>(&self, dir: P) -> PathBuf {
+        let dir = dir.as_ref();
+        if dir.is_absolute() {
+            return dir.to_path_buf();
+        }
+
+        let conf_base = self
+            .conf_file
+            .as_ref()
+            .and_then(|file| file.parent())
+            .map(|base| {
+                if base.as_os_str().is_empty() {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                } else if base.is_absolute() {
+                    base.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .map(|cwd| cwd.join(base))
+                        .unwrap_or_else(|_| base.to_path_buf())
+                }
+            });
+
+        if let Some(base) = &conf_base {
+            let candidate = base.join(dir);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            let candidate = cwd.join(dir);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        {
+            let candidate = exe_dir.join(dir);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+
+        // 目录尚不存在时优先挂到配置文件目录，避免按 CWD 落点漂移
+        conf_base
+            .map(|base| base.join(dir))
+            .unwrap_or_else(|| dir.to_path_buf())
+    }
+}
+
+fn resolve_domain_set_cache_dir(data_dir: Option<&Path>, conf_dir: Option<&Path>) -> PathBuf {
+    data_dir
+        .map(|dir| dir.join("domain-sets"))
+        .or_else(|| conf_dir.map(|dir| dir.join("data/domain-sets")))
+        .unwrap_or_else(|| PathBuf::from(crate::config::DEFAULT_CACHE_DIR))
 }
 
 fn resolve_filepath<P: AsRef<Path>>(filepath: P, base_file: Option<&PathBuf>) -> PathBuf {
@@ -2230,7 +2298,10 @@ mod tests {
 
         let domain_set = domain_set_providers
             .iter()
-            .flat_map(|p| p.get_domain_set().unwrap_or_default())
+            .flat_map(|p| {
+                p.get_domain_set(&cfg.domain_set_cache_dir())
+                    .unwrap_or_default()
+            })
             .collect::<DomainSet>();
 
         assert!(!domain_set.is_empty());
@@ -2257,7 +2328,10 @@ mod tests {
             .map(|s| s.as_slice())
             .unwrap_or_default()
             .iter()
-            .flat_map(|p| p.get_domain_set().unwrap_or_default())
+            .flat_map(|p| {
+                p.get_domain_set(&cfg.domain_set_cache_dir())
+                    .unwrap_or_default()
+            })
             .collect::<crate::collections::DomainSet>();
 
         let w = |s: &str| -> crate::config::WildcardName { s.parse().unwrap() };
@@ -2661,6 +2735,10 @@ mod tests {
             cfg.cache_file(),
             Path::new("/tmp/smartdns-data").join("smartdns.cache")
         );
+        assert_eq!(
+            cfg.domain_set_cache_dir(),
+            Path::new("/tmp/smartdns-data").join("domain-sets")
+        );
 
         let cfg = RuntimeConfig::builder()
             .with("data-dir /tmp/smartdns-data")
@@ -2668,6 +2746,23 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(cfg.cache_file(), PathBuf::from("/var/cache/smartdns.cache"));
+
+        // 没有 data-dir 时落到配置文件目录，服务从 System32/ 启动也不会写错位置
+        let cfg = RuntimeConfig::builder()
+            .with_conf_dir("/srv/smartdns")
+            .build()
+            .unwrap();
+        assert_eq!(
+            cfg.domain_set_cache_dir(),
+            Path::new("/srv/smartdns/data/domain-sets")
+        );
+
+        // 两者都没有时保留旧默认值，便于独立解析器/测试直接使用
+        let cfg = RuntimeConfig::builder().build().unwrap();
+        assert_eq!(
+            cfg.domain_set_cache_dir(),
+            Path::new(crate::config::DEFAULT_CACHE_DIR)
+        );
     }
 
     /// 回归：目录名不是 smartdns（如发行包目录 smartdns-<target>-<ver>）时，
@@ -2675,14 +2770,15 @@ mod tests {
     #[test]
     fn test_load_derives_managed_dir_from_conf_file_parent() {
         let dir = std::env::temp_dir().join("smartdns-x86_64-pc-windows-msvc-test");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
         let conf = dir.join("smartdns.conf");
-        std::fs::write(&conf, "server-name test\n").unwrap();
+        std::fs::write(&conf, "server-name test\ndata-dir ./data\n").unwrap();
 
         let cfg = RuntimeConfig::load(None, Some(&conf));
         assert_eq!(cfg.conf_dir(), Some(dir.as_path()));
         assert_eq!(cfg.managed_dir(), Some(dir.join("managed").as_path()));
         assert!(dir.join("managed").exists());
+        assert_eq!(cfg.data_dir(), Some(dir.join("data").as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

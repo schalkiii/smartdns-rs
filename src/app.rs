@@ -1,6 +1,6 @@
 use std::sync::Mutex as StdMutex;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::DerefMut,
     sync::{
         Arc,
@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use crate::{
-    config::{DomainSetProvider, ServerOpts},
+    config::{DomainSetHttpProvider, DomainSetProvider, ServerOpts},
     dns::{DnsRequest, DnsResponse, SerialMessage},
     dns_client::DnsClient,
     dns_conf::RuntimeConfig,
@@ -464,29 +464,49 @@ const DOMAIN_SET_REFRESH_START_DELAY: Duration = Duration::from_secs(5);
 const DOMAIN_SET_REFRESH_DEFAULT_SECS: u64 = 86_400;
 /// 防止配置里写 0/极小值导致刷新风暴。
 const DOMAIN_SET_REFRESH_MIN_SECS: u64 = 300;
+/// 调度器最长睡眠时间：缩短后新加订阅或配置变更最多一分钟就能被看到。
+const DOMAIN_SET_REFRESH_POLL_SECS: u64 = 60;
+/// 单个订阅失败后的重试间隔，避免坏 URL 每个调度周期都打一次。
+const DOMAIN_SET_REFRESH_RETRY_SECS: u64 = 300;
 
-fn domain_set_refresh_interval(cfg: &RuntimeConfig) -> Duration {
-    let secs = cfg
-        .domain_set_providers
-        .values()
-        .flatten()
-        .filter_map(|p| match p {
-            DomainSetProvider::Http(h) => Some(
-                h.interval
-                    .unwrap_or(DOMAIN_SET_REFRESH_DEFAULT_SECS as usize),
-            ),
-            DomainSetProvider::File(_) => None,
-        })
-        .min()
+fn domain_set_provider_interval(provider: &DomainSetHttpProvider) -> Duration {
+    let secs = provider
+        .interval
         .unwrap_or(DOMAIN_SET_REFRESH_DEFAULT_SECS as usize);
     Duration::from_secs(secs.max(DOMAIN_SET_REFRESH_MIN_SECS as usize) as u64)
 }
 
+/// URL 或 interval 改动后必须立即重新排队，否则旧配置的 `next_due`
+/// 会让新地址等到原周期（最长 24 小时）才生效。
+fn domain_set_provider_changed(
+    previous: Option<&DomainSetHttpProvider>,
+    current: &DomainSetHttpProvider,
+) -> bool {
+    previous != Some(current)
+}
+
+fn domain_set_refresh_interval(cfg: &RuntimeConfig) -> Duration {
+    cfg.domain_set_providers
+        .values()
+        .flatten()
+        .filter_map(|p| match p {
+            DomainSetProvider::Http(h) => Some(domain_set_provider_interval(h)),
+            DomainSetProvider::File(_) => None,
+        })
+        .min()
+        .unwrap_or(Duration::from_secs(DOMAIN_SET_REFRESH_DEFAULT_SECS))
+}
+
 /// 内置订阅刷新：监听器启动后才跑，先拉取 HTTP 订阅写缓存，再热重载规则。
 /// 启动路径只读缓存，所以系统 DNS 反过来依赖 smartdns 时也不会再死锁。
+///
+/// 每个订阅按自己的 `interval` 到期，不能按全局最小值一起刷新——否则一条
+/// 5 分钟订阅会把所有 24 小时订阅也拖着每 5 分钟拉一次。
 fn spawn_domain_set_refresher(runtime: &tokio::runtime::Runtime, app: Arc<App>) {
     runtime.spawn(async move {
         tokio::time::sleep(DOMAIN_SET_REFRESH_START_DELAY).await;
+        let mut next_due: HashMap<String, Instant> = HashMap::new();
+        let mut last_config: HashMap<String, DomainSetHttpProvider> = HashMap::new();
         loop {
             let cfg = app.cfg().await;
             let providers = cfg
@@ -499,32 +519,85 @@ fn spawn_domain_set_refresher(runtime: &tokio::runtime::Runtime, app: Arc<App>) 
                 })
                 .collect::<Vec<_>>();
             let interval = domain_set_refresh_interval(&cfg);
+            let cache_dir = cfg.domain_set_cache_dir();
             drop(cfg);
 
-            let mut refreshed = 0usize;
-            for provider in providers {
+            let now = Instant::now();
+            let mut active = HashSet::with_capacity(providers.len());
+            let mut due = Vec::new();
+            for provider in &providers {
                 let name = provider.name.clone();
-                match tokio::task::spawn_blocking(move || provider.refresh_cache()).await {
+                active.insert(name.clone());
+                if domain_set_provider_changed(last_config.get(&name), provider) {
+                    last_config.insert(name.clone(), provider.clone());
+                    next_due.insert(name.clone(), now);
+                }
+                if next_due.get(&name).is_some_and(|due_at| *due_at <= now) {
+                    due.push(provider.clone());
+                }
+            }
+            next_due.retain(|name, _| active.contains(name));
+            last_config.retain(|name, _| active.contains(name));
+
+            let mut successful = Vec::new();
+            for provider in due {
+                let name = provider.name.clone();
+                let provider_interval = domain_set_provider_interval(&provider);
+                let cache_dir = cache_dir.clone();
+                match tokio::task::spawn_blocking(move || provider.refresh_cache(&cache_dir)).await
+                {
                     Ok(Ok(count)) => {
                         log::info!("domain-set {} refreshed: {} records", name, count);
-                        refreshed += 1;
+                        successful.push((name, provider_interval));
                     }
                     Ok(Err(err)) => {
                         log::warn!("domain-set {} refresh failed: {err:#}", name);
+                        next_due.insert(
+                            name,
+                            Instant::now()
+                                + provider_interval
+                                    .min(Duration::from_secs(DOMAIN_SET_REFRESH_RETRY_SECS)),
+                        );
                     }
                     Err(err) => {
                         log::warn!("domain-set {} refresh task failed: {err}", name);
+                        next_due.insert(
+                            name,
+                            Instant::now()
+                                + provider_interval
+                                    .min(Duration::from_secs(DOMAIN_SET_REFRESH_RETRY_SECS)),
+                        );
                     }
                 }
             }
 
-            if refreshed > 0
-                && let Err(err) = app.reload().await
-            {
-                log::warn!("domain-set reload failed: {err:#}");
+            // 刷新成功不等于新规则生效：只有 reload 成功才推进下一次到期时间。
+            // reload 失败时 5 秒后重试刷新，避免“缓存已换、运行时仍是旧规则”长期卡住。
+            let mut reload_failed = false;
+            if !successful.is_empty() {
+                let reload_at = Instant::now();
+                match app.reload().await {
+                    Ok(_) => {
+                        for (name, provider_interval) in successful {
+                            next_due.insert(name, reload_at + provider_interval);
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("domain-set reload failed: {err:#}");
+                        reload_failed = true;
+                        for (name, _) in successful {
+                            next_due.insert(name, reload_at + Duration::from_secs(5));
+                        }
+                    }
+                }
             }
 
-            tokio::time::sleep(interval).await;
+            let sleep_for = if reload_failed {
+                Duration::from_secs(5)
+            } else {
+                interval.min(Duration::from_secs(DOMAIN_SET_REFRESH_POLL_SECS))
+            };
+            tokio::time::sleep(sleep_for).await;
         }
     });
 }
@@ -1096,9 +1169,60 @@ fn build_middleware(
 #[cfg(test)]
 mod tests {
     use super::{
-        INTERVAL_STATS_MAX_GAP_SECS, STATS_HISTORY_CAP, StatsSnapshot, compute_interval_avg_ms,
-        compute_interval_queries, push_stats_snapshot, should_refuse_query,
+        DOMAIN_SET_REFRESH_DEFAULT_SECS, DOMAIN_SET_REFRESH_MIN_SECS, INTERVAL_STATS_MAX_GAP_SECS,
+        STATS_HISTORY_CAP, StatsSnapshot, compute_interval_avg_ms, compute_interval_queries,
+        domain_set_provider_changed, domain_set_provider_interval, push_stats_snapshot,
+        should_refuse_query,
     };
+    use crate::config::{DomainSetContentType, DomainSetHttpProvider};
+    use std::time::Duration;
+
+    fn http_provider(interval: Option<usize>) -> DomainSetHttpProvider {
+        DomainSetHttpProvider {
+            name: "test-list".into(),
+            url: "https://example.com/list.txt".parse().unwrap(),
+            interval,
+            content_type: DomainSetContentType::List,
+        }
+    }
+
+    #[test]
+    fn test_domain_set_provider_interval_defaults_and_clamps() {
+        assert_eq!(
+            domain_set_provider_interval(&http_provider(None)),
+            Duration::from_secs(DOMAIN_SET_REFRESH_DEFAULT_SECS)
+        );
+        assert_eq!(
+            domain_set_provider_interval(&http_provider(Some(0))),
+            Duration::from_secs(DOMAIN_SET_REFRESH_MIN_SECS)
+        );
+        assert_eq!(
+            domain_set_provider_interval(&http_provider(Some(1))),
+            Duration::from_secs(DOMAIN_SET_REFRESH_MIN_SECS)
+        );
+        assert_eq!(
+            domain_set_provider_interval(&http_provider(Some(3600))),
+            Duration::from_secs(3600)
+        );
+    }
+
+    #[test]
+    fn test_domain_set_provider_changed_detects_url_and_interval_edits() {
+        let provider = http_provider(Some(3600));
+        assert!(domain_set_provider_changed(None, &provider));
+        assert!(!domain_set_provider_changed(Some(&provider), &provider));
+
+        let mut changed_url = provider.clone();
+        changed_url.url = "https://example.com/other.txt".parse().unwrap();
+        assert!(domain_set_provider_changed(Some(&provider), &changed_url));
+
+        let mut changed_interval = provider.clone();
+        changed_interval.interval = Some(600);
+        assert!(domain_set_provider_changed(
+            Some(&provider),
+            &changed_interval
+        ));
+    }
 
     /// 区间查询量：首个点无基线记 0；之后用累计值做差，计数回退也返回 0。
     #[test]

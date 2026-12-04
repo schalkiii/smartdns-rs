@@ -86,10 +86,11 @@ test("buildSubscriptionCreate normalizes fields and optional interval", () => {
   );
 });
 
-test("parseOptionalInterval rejects blank and non-numeric input", () => {
+test("parseOptionalInterval rejects blank, non-numeric and fractional input", () => {
   assert.equal(parseOptionalInterval(""), null);
   assert.equal(parseOptionalInterval("   "), null);
   assert.equal(parseOptionalInterval("abc"), null);
+  assert.equal(parseOptionalInterval("1.5"), null);
   assert.equal(parseOptionalInterval("0"), 0);
   assert.equal(parseOptionalInterval("3600"), 3600);
 });

@@ -1,6 +1,6 @@
 # SmartDNS-rs 项目审计报告（2026-12-02）
 
-- 审计对象：`D:\workspace\samrtdns-rs`，`main` @ `5114720`，版本 `0.13.9`
+- 审计对象：`D:\workspace\samrtdns-rs`，`main` @ `cc01dc5`，版本 `0.13.9`
 - 审计范围：`src/`、`tests/`、`webui/src/`、`.github/workflows/`、`docs/`、`AGENTS.md`、`TODO.md`
 - 说明：用户要求「审计后立即修复」，因此每条问题都带**本轮状态**；报告仍按「现状 → 问题 → 建议 → 优先级与并行性」组织，零背景的 Agent 可以直接照单开工。
 
@@ -16,7 +16,7 @@
 | 文档 | `docs/` 13 份 Markdown（2026-12-04）+ 根目录 `AGENTS.md`、`TODO.md`、`CHANGELOG.md` |
 | CI 工作流 | `build.yml`、`nightly.yml`、`nightly-macos.yml`、`test.yml`、`perf.yml`、`web-ui.yml`、`version.yml`、`wfcleanup.yml` |
 | 测试基线（审计时） | 419 + 10 = 429 passed / 0 failed / 13 ignored（`--features disable_icmp_ping`） |
-| 测试基线（当前） | 437 + 2 e2e passed / 12 ignored（2026-12-04，见 `TEST-MATRIX.md`） |
+| 测试基线（当前） | 457 个非 e2e：445 passed / 12 ignored + 2 e2e passed（2026-12-04，见 `TEST-MATRIX.md`） |
 | WebUI 单测（当前） | 22 个通过（`npm test`，node:test；format/chart/api/dashboard-forms） |
 
 ### 1.2 结构

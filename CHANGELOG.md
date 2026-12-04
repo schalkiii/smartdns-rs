@@ -8,6 +8,22 @@
 
 ## [Unreleased]
 
+### fix(domain-set): 独立刷新周期、缓存路径与订阅解析加固
+
+- 刷新调度从“所有订阅按全局最小 interval 一起拉”改为每个 HTTP 订阅按自己的
+  `interval` 到期；配置里的 URL/interval 变化会立即重新排队，reload 失败时
+  5 秒后重试，避免缓存已换但运行时仍是旧规则。
+- 缓存路径改为 `data-dir/domain-sets`（未配置 `data-dir` 时用配置文件目录下的
+  `data/domain-sets`），不再依赖进程工作目录；缓存写入改为先写临时文件再原子
+  替换。
+- 订阅解析支持 tab/多空格分隔，并去掉行首 UTF-8 BOM；HTTP 订阅启动阶段仍然
+  只读缓存，不发起网络请求。
+- `PUT /api/domain-sets` 允许 file provider 只改名；显式给 file provider 传
+  interval 返回 400。删除空的 `PUT /api/addresses` 路由，重复 address 改为 400。
+- WebUI 的 interval 输入拒绝小数，避免后端 `Option<usize>` 反序列化 422。
+- 新增 domain-set 调度、缓存原子写、BOM、file provider 更新和 stats 聚合测试；
+  `cargo test --workspace` 为 445 passed / 12 ignored + 2 e2e。
+
 ### test(webui): 覆盖 dashboard 表单请求体与订阅统计
 
 - 新增 `webui/src/lib/dashboard-forms.ts`，把配置行新增/编辑/删除和

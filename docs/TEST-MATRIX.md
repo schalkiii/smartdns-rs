@@ -7,9 +7,9 @@
 
 | 项 | 当前值 |
 | :--- | :--- |
-| 分支 | `feat/domain-set-cache` |
+| 分支 | `main`（`cc01dc5` 起） |
 | 全量命令 | `cargo test --workspace` |
-| 结果 | 437 个非 e2e 用例（另 12 个联网用例 ignored）+ 2 个 e2e，全部通过 |
+| 结果 | 457 个非 e2e 用例：445 passed / 12 ignored；另 2 个 e2e 全通过（2026-12-04） |
 | Linux 交叉验证 | WSL Ubuntu + Rust 1.100.0：`cargo check --bin smartdns`、`cargo clippy --all-targets -- -D warnings`、`cargo test --workspace` 全通过；432 passed / 12 ignored + 2 e2e（平台专属用例数量不同） |
 | WebUI 单测 | 22 例通过（`npm test`，node:test；`format.ts`、`chart.ts`、`api.ts`、`dashboard-forms.ts`） |
 | 门禁 | `cargo fmt --check`、`cargo clippy --all-targets`、markdownlint |

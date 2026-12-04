@@ -161,3 +161,67 @@ async fn query_types(State(state): State<Arc<ServeState>>) -> Json<Vec<NameCount
     let v = aggregate(&ring, |e| Some(e.query_type.clone()));
     Json(v)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns_mw_audit::QueryLogEntry;
+
+    fn entry(domain: &str, client: &str, query_type: &str, elapsed_ms: f64) -> QueryLogEntry {
+        QueryLogEntry {
+            time: chrono::Local::now(),
+            client: client.to_string(),
+            domain: domain.to_string(),
+            query_type: query_type.to_string(),
+            elapsed_ms,
+            result: "success".to_string(),
+            speed_ms: None,
+            source: "test".to_string(),
+            blocked: false,
+        }
+    }
+
+    #[test]
+    fn test_aggregate_counts_and_sorts_by_count_then_latency() {
+        let ring = Arc::new(Mutex::new(VecDeque::from([
+            entry("a.com", "192.0.2.1", "A", 10.0),
+            entry("b.com", "192.0.2.2", "A", 99.0),
+            entry("a.com", "192.0.2.1", "A", 30.0),
+        ])));
+
+        let ranked = aggregate(&ring, |e| Some(e.domain.clone()));
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].name, "a.com");
+        assert_eq!(ranked[0].count, 2);
+        assert_eq!(ranked[0].avg_time_ms, 20.0);
+        assert_eq!(ranked[1].name, "b.com");
+        assert_eq!(ranked[1].count, 1);
+
+        // 数量相同时按平均耗时降序，保证排行榜稳定可解释
+        let ring = Arc::new(Mutex::new(VecDeque::from([
+            entry("fast.com", "c1", "A", 1.0),
+            entry("slow.com", "c2", "A", 50.0),
+        ])));
+        let ranked = aggregate(&ring, |e| Some(e.domain.clone()));
+        assert_eq!(ranked[0].name, "slow.com");
+        assert_eq!(ranked[1].name, "fast.com");
+    }
+
+    #[test]
+    fn test_aggregate_skips_unclassified_and_handles_empty_ring() {
+        let ring = Arc::new(Mutex::new(VecDeque::from([
+            entry("skip.com", "c1", "A", 1.0),
+            entry("keep.com", "c2", "AAAA", 2.0),
+        ])));
+        let ranked = aggregate(&ring, |e| {
+            (e.query_type == "AAAA").then(|| e.domain.clone())
+        });
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].name, "keep.com");
+        assert_eq!(ranked[0].count, 1);
+        assert_eq!(ranked[0].avg_time_ms, 2.0);
+
+        let empty = Arc::new(Mutex::new(VecDeque::new()));
+        assert!(aggregate(&empty, |e| Some(e.domain.clone())).is_empty());
+    }
+}

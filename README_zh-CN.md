@@ -292,8 +292,11 @@ domain-set -type adblock -name ads -url https://example.org/easylist.txt -interv
 address /domain-set:ads/#
 ```
 
-HTTP 订阅在启动阶段只读 `data/domain-sets/<name>.txt` 本地缓存，不会阻塞启动；
-监听器起来后按最小的 `-interval` 在后台刷新并热重载，失败保留旧缓存。
+HTTP 订阅在启动阶段只读本地缓存，不会阻塞启动。缓存位于
+`<data-dir>/domain-sets/`（未配置 `data-dir` 时为
+`<配置文件目录>/data/domain-sets/`），不再依赖进程工作目录。监听器起来后，
+每条订阅按自己的 `-interval` 刷新（默认 86400 秒，最小 300 秒）并热重载；
+刷新失败保留旧缓存，并在 5 分钟内重试。
 
 更多高级配置请参考
 [这里](https://github.com/pymumu/smartdns/blob/doc/en/docs/configuration.md) 。

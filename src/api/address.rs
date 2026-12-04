@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use anyhow::anyhow;
 use serde::Deserialize;
 
 use crate::{
@@ -13,14 +12,14 @@ use crate::{
 
 use super::openapi::{
     IntoRouter, ToSchema,
-    http::{delete, get, post, put},
+    http::{delete, get, post},
     routes,
 };
 use super::{ApiError, DataListPayload, ServeState, StatefulRouter};
 use axum::{Json, extract::State, http::StatusCode};
 
 pub fn routes() -> StatefulRouter {
-    routes![list, create, update, delete].into_router()
+    routes![list, create, delete].into_router()
 }
 
 #[get("/addresses", tag = "Addresses")]
@@ -74,7 +73,10 @@ async fn create(
             .map(|(i, _)| *i);
 
         if idx.is_some() {
-            Err(anyhow!("address already exists"))?;
+            return Err(ApiError::BadRequest(format!(
+                "address already exists: {}",
+                rule.domain
+            )));
         } else {
             config.push(ConfigLine::Config {
                 config: ConfigItem::Address(rule),
@@ -105,9 +107,6 @@ async fn create(
 
     Ok(StatusCode::CREATED)
 }
-
-#[put("/addresses", tag = "Addresses")]
-async fn update() {}
 
 #[delete("/addresses", tag = "Addresses")]
 async fn delete(
