@@ -1,14 +1,18 @@
-use super::{DnsHandle, reap_tasks, sanitize_src_address};
+use super::{DnsHandle, sanitize_src_address};
 use crate::{dns::SerialMessage, libdns::Protocol, log};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::sync::Arc;
-use tokio::{net, task::JoinSet};
+use tokio::net;
 use tokio_util::sync::CancellationToken;
 
 /// 并发接收循环上限。
 ///
 /// 收包是同步 syscall，单个循环只能用一个核；多开几个循环让内核把数据包
 /// 分发给不同任务，才能吃满多核（与 C 版多线程事件循环的意图一致）。
-const MAX_RECV_LOOPS: usize = 8;
+const MAX_RECV_LOOPS: usize = 16;
+
+/// 单个接收循环最多保留的在途请求数，防止上游变慢时无限堆积。
+const MAX_INFLIGHT: usize = 1024;
 
 /// UDP 应答缓冲上限（DNS over UDP 最大 65535 字节）。
 const MAX_UDP_PACKET: usize = 65_535;
@@ -40,55 +44,61 @@ pub fn serve(socket: net::UdpSocket, handler: DnsHandle) -> CancellationToken {
 /// 单个接收循环：收包 → 交给处理链 → 直接在同一个 socket 上回包。
 ///
 /// 旧实现经 `UdpStream` 的 mpsc 通道统一收/发，所有数据包都要排进同一个
-/// 任务串行处理，成为吞吐天花板；这里每个请求自己 `send_to`，收发都不再
-/// 经过单点通道。
+/// 任务串行处理，成为吞吐天花板；现在每个接收循环自己维护在途请求集合，
+/// 既不经过单点通道，也不为每个包派生一个 Tokio 任务。
 async fn recv_loop(
     socket: Arc<net::UdpSocket>,
     handler: DnsHandle,
     cancel_signal: CancellationToken,
 ) -> std::io::Result<()> {
     let mut buf = vec![0u8; MAX_UDP_PACKET];
-    let mut tasks = JoinSet::new();
+    let mut pending = FuturesUnordered::new();
 
     loop {
-        let received = tokio::select! {
-            received = socket.recv_from(&mut buf) => received,
-            _ = cancel_signal.cancelled() => return Ok(()),
-        };
+        tokio::select! {
+            received = socket.recv_from(&mut buf) => {
+                let (len, src_addr) = match received {
+                    Ok(received) => received,
+                    Err(err) => {
+                        log::warn!("error receiving message on udp_socket: {}", err);
+                        continue;
+                    }
+                };
 
-        let (len, src_addr) = match received {
-            Ok(received) => received,
-            Err(err) => {
-                log::warn!("error receiving message on udp_socket: {}", err);
-                continue;
-            }
-        };
+                // verify that the src address is safe for responses
+                if let Err(err) = sanitize_src_address(src_addr) {
+                    log::warn!("address can not be responded to {src_addr}: {err}");
+                    continue;
+                }
 
-        // verify that the src address is safe for responses
-        if let Err(err) = sanitize_src_address(src_addr) {
-            log::warn!("address can not be responded to {src_addr}: {err}");
-            continue;
-        }
+                let bytes = buf[..len].to_vec();
+                let socket = socket.clone();
+                let handler = handler.clone();
 
-        let bytes = buf[..len].to_vec();
-        let socket = socket.clone();
-        let handler = handler.clone();
+                pending.push(async move {
+                    let req_message = SerialMessage::binary(bytes, src_addr, Protocol::Udp);
+                    let res_message = handler.send(req_message).await;
 
-        tasks.spawn(async move {
-            let req_message = SerialMessage::binary(bytes, src_addr, Protocol::Udp);
-            let res_message = handler.send(req_message).await;
+                    match Vec::<u8>::try_from(res_message) {
+                        Ok(buffer) => {
+                            if let Err(err) = socket.send_to(&buffer, src_addr).await {
+                                log::error!("UDP stream processing failed from{:?}", err);
+                            }
+                        }
+                        Err(err) => log::error!("UDP stream processing failed from{:?}", err),
+                    }
+                });
 
-            match Vec::<u8>::try_from(res_message) {
-                Ok(buffer) => {
-                    if let Err(err) = socket.send_to(&buffer, src_addr).await {
-                        log::error!("UDP stream processing failed from{:?}", err);
+                if pending.len() >= MAX_INFLIGHT {
+                    tokio::select! {
+                        _ = pending.next() => {}
+                        _ = cancel_signal.cancelled() => return Ok(()),
                     }
                 }
-                Err(err) => log::error!("UDP stream processing failed from{:?}", err),
             }
-        });
-
-        reap_tasks(&mut tasks);
+            Some(_) = pending.next(), if !pending.is_empty() => {}
+            _ = cancel_signal.cancelled() => return Ok(()),
+        }
     }
 }
 

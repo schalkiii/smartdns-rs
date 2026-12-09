@@ -264,13 +264,16 @@ impl From<CancellationToken> for ServerHandle {
 
 #[derive(Debug, Clone)]
 pub struct DnsHandle {
-    sender: mpsc::UnboundedSender<IncomingDnsMessage>,
+    sender: mpsc::Sender<IncomingDnsMessage>,
     opts: ServerOpts,
 }
 
 pub type IncomingDnsMessage = (SerialMessage, ServerOpts, oneshot::Sender<SerialMessage>);
 
-pub type IncomingDnsRequest = mpsc::UnboundedReceiver<IncomingDnsMessage>;
+pub type IncomingDnsRequest = mpsc::Receiver<IncomingDnsMessage>;
+
+/// 请求队列容量。队列满时立即回 REFUSED，避免 UDP 洪泛把内存拖爆。
+const DNS_REQUEST_QUEUE_CAPACITY: usize = 65_536;
 
 /// 用 REFUSED 应答一个无法进入处理链的请求（并发超限、处理通道已关闭等）。
 pub fn refused_response(message: SerialMessage) -> SerialMessage {
@@ -285,7 +288,7 @@ pub fn refused_response(message: SerialMessage) -> SerialMessage {
 
 impl DnsHandle {
     pub fn new() -> (IncomingDnsRequest, Self) {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(DNS_REQUEST_QUEUE_CAPACITY);
         (
             rx,
             Self {
@@ -299,8 +302,8 @@ impl DnsHandle {
         let message = message.into();
         let (tx, rx) = oneshot::channel();
 
-        if let Err(err) = self.sender.send((message, self.opts.clone(), tx)) {
-            return refused_response(err.0.0);
+        if let Err(err) = self.sender.try_send((message, self.opts.clone(), tx)) {
+            return refused_response(err.into_inner().0);
         }
 
         match rx.await {
@@ -368,5 +371,57 @@ fn sanitize_src_address(src: SocketAddr) -> Result<(), String> {
     match src.ip() {
         IpAddr::V4(v4) => verify_v4(v4),
         IpAddr::V6(v6) => verify_v6(v6),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::libdns::{
+        Protocol,
+        proto::{
+            op::{MessageType, OpCode, Query},
+            rr::{Name, RecordType},
+        },
+    };
+    use std::str::FromStr;
+    use std::time::Duration;
+
+    fn query(id: u16, name: &str) -> SerialMessage {
+        let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+        message.add_query(Query::query(Name::from_str(name).unwrap(), RecordType::A));
+        SerialMessage::raw(message, "127.0.0.1:53000".parse().unwrap(), Protocol::Udp)
+    }
+
+    #[tokio::test]
+    async fn test_send_refuses_when_queue_full() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = DnsHandle {
+            sender: tx,
+            opts: Default::default(),
+        };
+
+        let first = {
+            let handle = handle.clone();
+            tokio::spawn(async move { handle.send(query(0x1111, "first.test.")).await })
+        };
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while handle.sender.capacity() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first request did not enter the queue");
+
+        let refused = handle.send(query(0x2222, "second.test.")).await;
+        let response = Message::try_from(refused).unwrap();
+        assert_eq!(response.id(), 0x2222);
+        assert_eq!(response.response_code(), ResponseCode::Refused);
+
+        let (message, _opts, sender) = rx.recv().await.unwrap();
+        let addr = message.addr();
+        let _ = sender.send(SerialMessage::raw(Message::query(), addr, Protocol::Udp));
+        first.await.unwrap();
     }
 }
