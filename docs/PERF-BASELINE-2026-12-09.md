@@ -160,12 +160,21 @@ Z:\rust_target\bench\udp_load.exe --server 127.0.0.1:15360 --clients 64 --inflig
 
 ## 部署验证
 
-本轮 release 构建完成于 2026-12-10，二进制 SHA256 为
-`B2B09A33751B80E433E8D07F8B322D3306E07C03976EA04207F27EEF755B8B83`，已替换
+第 3 轮 release 构建完成于 2026-12-10，提交 `1599f60`，二进制 SHA256 为
+`867E2CED3A9B41B0EBD472FA48B496B7120FA54560C57F67EE45CEF4308B1BDC`，已替换
 `C:\CommonTools\smartdns-x86_64-pc-windows-msvc\smartdns.exe`，旧文件备份为
-`smartdns.exe.bak-20261210-before-5ef679f`。
+`smartdns.exe.bak-20261210-before-1599f60`。
 
-重启后本机 9053 端口正常应答 `www.baidu.com`，`http://127.0.0.1:8083/api/version`
-返回 `0.13.9`，进程保持运行。部署后的 A/B 复测受同机其他构建影响波动较大
-（基线 136k–217k QPS，新版 184k–210k QPS），不能作为新的性能结论；固定 A/B
-仍以本轮前面的 164.5k 对 166.7k–168.4k 为准，约提升 1.3%–2.3%。
+重启后进程 PID 95948 监听 9053，`nslookup -port=9053 www.baidu.com 127.0.0.1`
+返回 `180.101.49.44`、`180.101.51.73` 和两条 IPv6；`http://127.0.0.1:8083/api/version`
+返回 `0.13.9`。部署后的二进制 SHA256 与构建产物一致。
+
+上一轮（有界队列）的部署记录：release SHA256
+`B2B09A33751B80E433E8D07F8B322D3306E07C03976EA04207F27EEF755B8B83`，旧文件
+备份为 `smartdns.exe.bak-20261210-before-5ef679f`。
+
+第 2 轮的 A/B 复测受同机其他构建影响波动较大（基线 136k–217k QPS，新版
+184k–210k QPS），不能作为新的性能结论；固定 A/B 仍以本轮前面的 164.5k 对
+166.7k–168.4k 为准，约提升 1.3%–2.3%。第 3 轮的缓存数字是在同一台机器上
+顺序跑的 5 秒样本，绝对值会受负载影响，但缓存热键从 5.5 万到 18.4 万的差距
+远大于负载波动。
