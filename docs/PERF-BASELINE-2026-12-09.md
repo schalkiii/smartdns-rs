@@ -78,6 +78,28 @@ CPU 反而更高，因此不保留。
 直接回 REFUSED，和 C 版超过并发上限时的行为一致。正常 16 万 QPS 下队列远未打满，
 吞吐不受影响；过载时先丢新请求，不让进程被内存拖死。
 
+## 多在途压测：客户端上限不等于服务端上限
+
+原来的压测器每个客户端线程只有一条在途查询。64 个客户端、RTT 约 250–340 µs 时，
+客户端理论上限只有 18–26 万 QPS，测出来的 16.4 万很可能先撞到压测器自己。
+给 `udp_load` 加 `--inflight N` 后，每个客户端每轮先发 N 个查询再收 N 个响应：
+
+| 客户端在途数 | QPS | 平均延迟 | 最大延迟 | 丢包 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 222,052 | 246.7 µs | 30.1 ms | 0 |
+| 4 | 233,291 | 234.2 µs | 17.5 ms | 0 |
+| 16 | 256,418 | 213.0 µs | 20.8 ms | 0 |
+| 64 | 260,355 | 185.3 µs | 13.6 ms | 0 |
+
+这是最终 release、`static.conf`、64 客户端、6 秒、预热 1 秒的结果。把响应校验
+收紧为“ID 匹配 + QR=1 + RCODE=0 + ANCOUNT>0”后，在机器负载约 36% 的 4 秒复测
+得到 150.5k / 191.4k / 207.7k QPS（inflight 1/16/64），其中 inflight 64 有
+0.02% 丢包。两组数字的差距主要来自机器负载和采样时长，取低值也更保守。
+
+结论：**16.4 万是单在途客户端能压出的数字，不是服务端上限。** 服务端在静态
+A 记录场景至少能跑 20 万 QPS，安静时约 26 万；后续比较服务端优化必须固定
+`--inflight`，并且先确认压测器没有成为瓶颈。
+
 ## 这组数字说明什么
 
 1. **单查询 49 µs CPU 太高。** 一个静态 A 记录应答不需要这么多计算，主要开销在
@@ -104,7 +126,7 @@ rustc -O contrib\perf\udp_load.rs -o Z:\rust_target\bench\udp_load.exe
 
 # 服务端起在 15360，然后压测
 Z:\rust_target\release\smartdns.exe run -c Z:\rust_target\bench\static.conf -d Z:\rust_target\bench
-Z:\rust_target\bench\udp_load.exe --server 127.0.0.1:15360 --clients 64 --seconds 8 --warmup 1
+Z:\rust_target\bench\udp_load.exe --server 127.0.0.1:15360 --clients 64 --inflight 16 --seconds 8 --warmup 1
 ```
 
 配置文件在 `Z:\rust_target\bench\`，属于本机临时压测资产，不进仓库。

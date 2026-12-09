@@ -2,8 +2,8 @@
 //!
 //! The Python suite is useful for functional regression, but its single-process
 //! client tops out around 23k QPS and cannot expose server-side scheduling
-//! changes. This helper keeps one in-flight query per client thread so the
-//! server sees realistic concurrent UDP traffic, without requiring dnsperf.
+//! changes. This helper keeps a configurable number of in-flight queries per
+//! client thread so it can saturate the server instead of measuring itself.
 //!
 //! Build and run:
 //! `rustc -O contrib/perf/udp_load.rs -o udp_load.exe`
@@ -22,9 +22,23 @@ const DNS_HEADER_LEN: usize = 12;
 const DNS_TYPE_A: u16 = 1;
 const DNS_CLASS_IN: u16 = 1;
 
+/// A response only counts as success when it is a positive answer for our
+/// query, not merely an NXDOMAIN/REFUSED packet that happens to echo the ID.
+fn is_positive_answer(response: &[u8], query: &[u8]) -> bool {
+    if response.len() < DNS_HEADER_LEN || response[..2] != query[..2] {
+        return false;
+    }
+    let flags = u16::from_be_bytes([response[2], response[3]]);
+    let is_response = flags & 0x8000 != 0;
+    let rcode = flags & 0x000f;
+    let answer_count = u16::from_be_bytes([response[6], response[7]]);
+    is_response && rcode == 0 && answer_count > 0
+}
+
 struct Config {
     server: SocketAddr,
     clients: usize,
+    inflight: usize,
     seconds: u64,
     warmup_secs: u64,
     timeout: Duration,
@@ -36,6 +50,7 @@ impl Default for Config {
         Self {
             server: "127.0.0.1:15360".parse().expect("valid default server"),
             clients: 64,
+            inflight: 1,
             seconds: 8,
             warmup_secs: 1,
             timeout: Duration::from_secs(2),
@@ -45,7 +60,7 @@ impl Default for Config {
 }
 
 fn usage() -> &'static str {
-    "usage: udp_load [--server IP:PORT] [--clients N] [--seconds N] [--warmup N] [--timeout-ms N] [--name DOMAIN]"
+    "usage: udp_load [--server IP:PORT] [--clients N] [--inflight N] [--seconds N] [--warmup N] [--timeout-ms N] [--name DOMAIN]"
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -67,6 +82,11 @@ fn parse_args() -> Result<Config, String> {
                 cfg.clients = value()?
                     .parse()
                     .map_err(|err| format!("invalid --clients: {err}"))?
+            }
+            "--inflight" => {
+                cfg.inflight = value()?
+                    .parse()
+                    .map_err(|err| format!("invalid --inflight: {err}"))?
             }
             "--seconds" => {
                 cfg.seconds = value()?
@@ -95,6 +115,9 @@ fn parse_args() -> Result<Config, String> {
 
     if cfg.clients == 0 {
         return Err("--clients must be greater than zero".to_string());
+    }
+    if cfg.inflight == 0 {
+        return Err("--inflight must be greater than zero".to_string());
     }
     if cfg.seconds == 0 {
         return Err("--seconds must be greater than zero".to_string());
@@ -167,6 +190,7 @@ fn main() -> ExitCode {
         let timeout = cfg.timeout;
         let seconds = cfg.seconds;
         let warmup_secs = cfg.warmup_secs;
+        let inflight = cfg.inflight;
 
         handles.push(thread::spawn(move || {
             let socket = match UdpSocket::bind("0.0.0.0:0") {
@@ -188,30 +212,45 @@ fn main() -> ExitCode {
             // Warm caches and let the server reach steady state before counting.
             let warmup_end = Instant::now() + Duration::from_secs(warmup_secs);
             while Instant::now() < warmup_end {
-                let _ = socket.send(&packet);
-                let _ = socket.recv(&mut response);
+                for _ in 0..inflight {
+                    let _ = socket.send(&packet);
+                }
+                for _ in 0..inflight {
+                    let _ = socket.recv(&mut response);
+                }
             }
 
             let mut result = WorkerResult::default();
             let measure_end = Instant::now() + Duration::from_secs(seconds);
             while Instant::now() < measure_end {
                 let started = Instant::now();
-                if socket.send(&packet).is_err() {
+                let mut batch_sent = 0;
+                for _ in 0..inflight {
                     result.sent += 1;
-                    result.failed += 1;
-                    continue;
-                }
-                result.sent += 1;
-
-                match socket.recv(&mut response) {
-                    Ok(len) if len >= DNS_HEADER_LEN && response[..2] == packet[..2] => {
-                        let elapsed = started.elapsed().as_nanos() as u64;
-                        result.ok += 1;
-                        result.total_latency_ns += elapsed as u128;
-                        result.max_latency_ns = result.max_latency_ns.max(elapsed);
+                    if socket.send(&packet).is_err() {
+                        result.failed += 1;
+                    } else {
+                        batch_sent += 1;
                     }
-                    Ok(_) => result.failed += 1,
-                    Err(_) => result.failed += 1,
+                }
+
+                let mut batch_ok = 0;
+                for _ in 0..batch_sent {
+                    match socket.recv(&mut response) {
+                        Ok(len) if is_positive_answer(&response[..len], &packet) => {
+                            batch_ok += 1;
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+
+                result.ok += batch_ok;
+                result.failed += batch_sent - batch_ok;
+                if batch_ok > 0 {
+                    let elapsed = started.elapsed().as_nanos() / batch_ok as u128;
+                    result.total_latency_ns += elapsed * batch_ok as u128;
+                    result.max_latency_ns = result.max_latency_ns.max(elapsed as u64);
                 }
             }
 
@@ -253,8 +292,9 @@ fn main() -> ExitCode {
     };
 
     println!(
-        "clients={} seconds={} sent={} ok={} failed={} qps={:.0} avg_us={:.1} max_us={:.1} loss_pct={:.4}",
+        "clients={} inflight={} seconds={} sent={} ok={} failed={} qps={:.0} avg_us={:.1} max_us={:.1} loss_pct={:.4}",
         cfg.clients,
+        cfg.inflight,
         cfg.seconds,
         total.sent,
         total.ok,
