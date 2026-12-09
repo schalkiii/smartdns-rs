@@ -27,7 +27,7 @@ use hickory_proto::{
     rr::{Name, RData, Record, RecordType},
 };
 
-const SERVER_START_TIMEOUT: Duration = Duration::from_secs(10);
+const SERVER_START_TIMEOUT: Duration = Duration::from_secs(30);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);

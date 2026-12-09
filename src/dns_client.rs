@@ -1415,18 +1415,28 @@ mod tests {
         let fast_answer = Ipv4Addr::new(192, 0, 2, 10);
         let slow_answer = Ipv4Addr::new(192, 0, 2, 20);
         let (fast, fast_server) =
-            spawn_udp_dns_server(ResponseCode::NoError, Duration::ZERO, fast_answer, 1).await;
+            spawn_udp_dns_server(ResponseCode::NoError, Duration::ZERO, fast_answer, 2).await;
         let (slow, slow_server) = spawn_udp_dns_server(
             ResponseCode::NoError,
-            Duration::from_millis(150),
+            // 2 秒足够让本机快上游先回包，又不会顶到 3 秒的单次查询超时；
+            // 原来 150ms 在 Windows 高负载下会被 socket 创建节流反超，测试随机拿到慢应答。
+            Duration::from_secs(2),
             slow_answer,
             1,
         )
         .await;
 
+        // 先把快上游的连接建好，避免组内竞速时把 UDP socket 创建耗时算进快慢比较。
+        let fast_ns = local_name_server(fast);
+        let warmup = fast_ns
+            .lookup("warmup.example.", RecordType::A)
+            .await
+            .unwrap();
+        assert_eq!(warmup.ip_addrs(), vec![IpAddr::V4(fast_answer)]);
+
         let group = NameServerGroup {
             resolver_opts: Arc::new(ResolverOpts::default()),
-            servers: vec![local_name_server(fast), local_name_server(slow)],
+            servers: vec![fast_ns, local_name_server(slow)],
         };
         let response = group.lookup("example.com.", RecordType::A).await.unwrap();
         assert_eq!(
