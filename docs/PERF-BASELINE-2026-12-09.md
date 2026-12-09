@@ -108,3 +108,15 @@ Z:\rust_target\bench\udp_load.exe --server 127.0.0.1:15360 --clients 64 --second
 ```
 
 配置文件在 `Z:\rust_target\bench\`，属于本机临时压测资产，不进仓库。
+
+## 部署验证
+
+本轮 release 构建完成于 2026-12-10，二进制 SHA256 为
+`B2B09A33751B80E433E8D07F8B322D3306E07C03976EA04207F27EEF755B8B83`，已替换
+`C:\CommonTools\smartdns-x86_64-pc-windows-msvc\smartdns.exe`，旧文件备份为
+`smartdns.exe.bak-20261210-before-5ef679f`。
+
+重启后本机 9053 端口正常应答 `www.baidu.com`，`http://127.0.0.1:8083/api/version`
+返回 `0.13.9`，进程保持运行。部署后的 A/B 复测受同机其他构建影响波动较大
+（基线 136k–217k QPS，新版 184k–210k QPS），不能作为新的性能结论；固定 A/B
+仍以本轮前面的 164.5k 对 166.7k–168.4k 为准，约提升 1.3%–2.3%。
