@@ -2,12 +2,13 @@ use std::collections::VecDeque;
 use std::io;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
 
 use chrono::prelude::*;
+use parking_lot::Mutex;
 use serde::Serialize;
 use smallvec::SmallVec;
 use tokio::sync::mpsc::{self, Sender};
@@ -150,11 +151,9 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsAuditMiddl
     }
 }
 
-/// 查询日志只是诊断数据，锁被毒化不应让后续所有查询 panic：取回内部值继续用。
+/// 查询日志只是诊断数据；parking_lot 锁无中毒语义，入队不会因其他线程 panic 失效。
 fn push_query_log(query_log: &Mutex<VecDeque<QueryLogEntry>>, entry: QueryLogEntry) {
-    let mut q = query_log
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut q = query_log.lock();
     q.push_back(entry);
     if q.len() > QUERY_LOG_MAX {
         q.pop_front();

@@ -708,7 +708,7 @@ mod tests {
         };
         {
             let ring = api.app.query_log();
-            let mut ring = ring.lock().unwrap();
+            let mut ring = ring.lock();
             ring.push_back(entry("ads.example.com", "192.0.2.1", "A"));
             ring.push_back(entry("news.example.com", "192.0.2.2", "AAAA"));
             ring.push_back(entry("ads.other.com", "198.51.100.1", "A"));

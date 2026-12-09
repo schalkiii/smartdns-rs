@@ -3338,6 +3338,7 @@ dependencies = [
  "nom 8.0.0",
  "num-traits",
  "once_cell",
+ "parking_lot",
  "quinn",
  "rand 0.9.4",
  "rangemap",

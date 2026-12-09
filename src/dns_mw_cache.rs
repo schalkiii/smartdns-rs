@@ -29,8 +29,9 @@ use crate::{
     middleware::*,
 };
 use lru::LruCache;
+use parking_lot::Mutex;
 use tokio::sync::Notify;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 
 #[derive(Clone)]
 pub struct PrefetchTask {
@@ -695,7 +696,7 @@ impl DnsCache {
         while self.used_bytes() > self.max_bytes {
             let mut evicted = false;
             for shard in &self.shards {
-                let mut guard = shard.lock().await;
+                let mut guard = shard.lock();
                 if let Some((query, entry)) = guard.pop_lru() {
                     self.add_bytes(-(entry_size(&query, &entry) as isize));
                     evicted = true;
@@ -714,7 +715,7 @@ impl DnsCache {
     pub async fn entry_count(&self) -> usize {
         let mut total = 0;
         for shard in &self.shards {
-            total += shard.lock().await.len();
+            total += shard.lock().len();
         }
         total
     }
@@ -723,7 +724,7 @@ impl DnsCache {
     async fn snapshot_entries(&self) -> Vec<DnsCacheEntry> {
         let mut out = Vec::new();
         for shard in &self.shards {
-            let guard = shard.lock().await;
+            let guard = shard.lock();
             for (_, entry) in guard.iter() {
                 out.push(entry.clone());
             }
@@ -789,10 +790,8 @@ impl DnsCache {
                     let query = entry.data.query().clone();
                     let size = entry_size(&query, &entry);
                     let idx = shard_index_of(&query, self.shards.len());
-                    if let Some((evicted_query, evicted_entry)) = self.shards[idx]
-                        .lock()
-                        .await
-                        .push(query.clone(), entry.clone())
+                    if let Some((evicted_query, evicted_entry)) =
+                        self.shards[idx].lock().push(query.clone(), entry.clone())
                     {
                         self.add_bytes(-(entry_size(&evicted_query, &evicted_entry) as isize));
                     }
@@ -800,7 +799,6 @@ impl DnsCache {
                     // 重建就绪堆（用条目的真实 valid_until）。
                     self.prefetch_heap
                         .lock()
-                        .await
                         .push(Reverse(PrefetchKey(entry.valid_until, query)));
                 }
                 self.enforce_memory_budget().await;
@@ -816,10 +814,10 @@ impl DnsCache {
 
     pub async fn clear(&self) {
         for shard in &self.shards {
-            shard.lock().await.clear();
+            shard.lock().clear();
         }
         // 同步清空预取就绪堆，否则堆中残留旧 Query 会在下次 get_expired 时才被回收。
-        self.prefetch_heap.lock().await.clear();
+        self.prefetch_heap.lock().clear();
         self.total_bytes
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
@@ -827,7 +825,7 @@ impl DnsCache {
     pub async fn cached_records(&self) -> Vec<CachedQueryRecord> {
         let mut out = Vec::new();
         for shard in &self.shards {
-            let guard = shard.lock().await;
+            let guard = shard.lock();
             for (query, entry) in guard.iter() {
                 out.push(CachedQueryRecord {
                     name: query.name().clone(),
@@ -874,10 +872,10 @@ impl DnsCache {
         let new_entry = DnsCacheEntry::new(lookup.clone(), valid_until);
         let new_size = entry_size(&query, &new_entry);
         {
-            let mut shard = self.shards[idx].lock().await;
+            let mut shard = self.shards[idx].lock();
             if let Some(entry) = shard.get_mut(&query) {
                 let old_size = entry_size(&query, entry);
-                entry.data = lookup.clone();
+                entry.data = Arc::new(lookup.clone());
                 entry.valid_until = valid_until;
                 entry.stats.hit();
                 self.add_bytes(new_size as isize - old_size as isize);
@@ -892,7 +890,6 @@ impl DnsCache {
         // 压入 prefetch 就绪堆（最小堆按过期时间排序）。
         self.prefetch_heap
             .lock()
-            .await
             .push(Reverse(PrefetchKey(valid_until, query)));
 
         lookup
@@ -920,10 +917,10 @@ impl DnsCache {
         let new_entry = DnsCacheEntry::new(resp.clone(), valid_until);
         let new_size = entry_size(&query, &new_entry);
         {
-            let mut shard = self.shards[idx].lock().await;
+            let mut shard = self.shards[idx].lock();
             if let Some(entry) = shard.get_mut(&query) {
                 let old_size = entry_size(&query, entry);
-                entry.data = resp.clone();
+                entry.data = Arc::new(resp.clone());
                 entry.valid_until = valid_until;
                 entry.stats.hit();
                 self.add_bytes(new_size as isize - old_size as isize);
@@ -1028,44 +1025,53 @@ impl DnsCache {
     /// Based on the query, see if there are any records available
     async fn get(&self, query: &Query, now: Instant) -> Option<(DnsResponse, CacheStatus)> {
         let idx = shard_index_of(query, self.shards.len());
-        let mut guard = self.shards[idx].lock().await;
 
-        guard.get_mut(query).map(|value| {
+        // 分片锁内只做命中判定、命中计数和 Arc 克隆；深拷贝与应答改写留到锁外，
+        // 否则单热键的所有请求都会在克隆整条 DNS 应答时串行排队。
+        let (data, status, ttl) = {
+            let mut guard = self.shards[idx].lock();
+            let value = guard.get_mut(query)?;
             value.stats.hit();
-            let mut res = value.data.clone();
 
-            // For CNAME query, the cached response might only contain A/AAAA records
-            // with the final name of the CNAME chain. If so, we should rewrite
-            // the record names to match the original query name.
-            // We detect this by checking if there are no CNAME records in the
-            // response, all records are IP records, and there are records with a
-            // name different from the query name.
-            let has_cname = res
-                .answers()
-                .iter()
-                .any(|r| r.record_type() == RecordType::CNAME);
-
-            let all_ip_records = !res.answers().is_empty()
-                && res.answers().iter().all(|r| r.record_type().is_ip_addr());
-
-            if !has_cname
-                && all_ip_records
-                && res.answers().iter().any(|r| r.name() != query.name())
-            {
-                let query_name = query.name().clone();
-                for record in res.answers_mut() {
-                    record.set_name(query_name.clone());
-                }
-            }
-
-            if value.is_current(now) {
-                res.set_max_ttl(value.ttl(now).as_secs() as u32);
-                (res, CacheStatus::Valid)
+            let status = if value.is_current(now) {
+                CacheStatus::Valid
             } else {
-                res.set_max_ttl(self.expired_reply_ttl as u32);
-                (res, CacheStatus::Expired)
+                CacheStatus::Expired
+            };
+            let ttl = if status == CacheStatus::Valid {
+                value.ttl(now).as_secs() as u32
+            } else {
+                self.expired_reply_ttl as u32
+            };
+
+            (value.data.clone(), status, ttl)
+        };
+
+        let mut res = Arc::unwrap_or_clone(data);
+
+        // For CNAME query, the cached response might only contain A/AAAA records
+        // with the final name of the CNAME chain. If so, we should rewrite
+        // the record names to match the original query name.
+        // We detect this by checking if there are no CNAME records in the
+        // response, all records are IP records, and there are records with a
+        // name different from the query name.
+        let has_cname = res
+            .answers()
+            .iter()
+            .any(|r| r.record_type() == RecordType::CNAME);
+
+        let all_ip_records =
+            !res.answers().is_empty() && res.answers().iter().all(|r| r.record_type().is_ip_addr());
+
+        if !has_cname && all_ip_records && res.answers().iter().any(|r| r.name() != query.name()) {
+            let query_name = query.name().clone();
+            for record in res.answers_mut() {
+                record.set_name(query_name.clone());
             }
-        })
+        }
+
+        res.set_max_ttl(ttl);
+        Some((res, status))
     }
 
     async fn get_expired(
@@ -1094,7 +1100,7 @@ impl DnsCache {
         loop {
             // 取出堆顶（最早过期）候选并立即释放堆锁，避免与 insert 的锁顺序相撞。
             let top = {
-                let mut heap = self.prefetch_heap.lock().await;
+                let mut heap = self.prefetch_heap.lock();
                 match heap.pop() {
                     Some(t) => t.0,
                     None => break,
@@ -1114,7 +1120,7 @@ impl DnsCache {
             }
 
             let idx = shard_index_of(&query, self.shards.len());
-            let mut guard = self.shards[idx].lock().await;
+            let mut guard = self.shards[idx].lock();
             let entry = match guard.get_mut(&query) {
                 Some(e) => e,
                 None => continue, // 已被 LRU 淘汰，堆中存在过期条目，丢弃
@@ -1142,7 +1148,7 @@ impl DnsCache {
 
         // 把需要保留的堆条目放回（释放堆锁期间被弹出的那些）。
         if !requeue.is_empty() {
-            let mut heap = self.prefetch_heap.lock().await;
+            let mut heap = self.prefetch_heap.lock();
             for key in requeue {
                 heap.push(Reverse(key));
             }
@@ -1150,7 +1156,7 @@ impl DnsCache {
 
         // 下次检查时间：取堆中下一个（最早的）未过期条目距离现在的间隔。
         let most_recent = {
-            let heap = self.prefetch_heap.lock().await;
+            let heap = self.prefetch_heap.lock();
             match heap.peek().cloned() {
                 Some(Reverse(PrefetchKey(exp, _))) if exp > threshold => exp
                     .saturating_duration_since(threshold)
@@ -1168,7 +1174,7 @@ impl DnsCache {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CacheStatus {
     Valid,
     Expired,
@@ -1198,7 +1204,9 @@ fn entry_size(query: &Query, entry: &DnsCacheEntry) -> usize {
 
 #[derive(Clone)]
 struct DnsCacheEntry<T = DnsResponse> {
-    data: T,
+    /// 缓存数据用 Arc 共享：命中时只在分片锁内克隆指针，真正需要独占修改的
+    /// 调用方再在锁外 `Arc::unwrap_or_clone`，避免单热键把深拷贝串行化。
+    data: Arc<T>,
     valid_until: Instant,
     is_in_prefetching: bool,
     prefetch_failure_time: Option<Instant>,
@@ -1208,7 +1216,7 @@ struct DnsCacheEntry<T = DnsResponse> {
 impl<T> DnsCacheEntry<T> {
     fn new(data: T, valid_until: Instant) -> Self {
         Self {
-            data,
+            data: Arc::new(data),
             valid_until,
             is_in_prefetching: false,
             prefetch_failure_time: None,
@@ -1217,7 +1225,7 @@ impl<T> DnsCacheEntry<T> {
     }
 
     fn set_data(&mut self, data: T) {
-        self.data = data;
+        self.data = Arc::new(data);
         self.is_in_prefetching = false;
         self.prefetch_failure_time = None;
     }
@@ -1867,5 +1875,42 @@ mod tests {
             assert_eq!(first, shard_index_of(q, CACHE_SHARD_COUNT));
             assert!(first < CACHE_SHARD_COUNT);
         }
+    }
+
+    /// 缓存单键读取的微基准，仅用于定位热路径开销：
+    /// `cargo test --release bench_cache_get_single_key -- --ignored --nocapture`
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore]
+    async fn bench_cache_get_single_key() {
+        let lookup = create_lookup(
+            "hot.cache.example.",
+            RData::A("192.0.2.1".parse().unwrap()),
+            3000,
+        );
+        let cache = DnsCache::new(32_768, false, 0, 5, 0);
+        let query = lookup.data.query().clone();
+        let now = Instant::now();
+        cache
+            .insert_records(
+                query.clone(),
+                lookup.data.record_iter().cloned(),
+                now,
+                "default",
+            )
+            .await;
+
+        const N: usize = 200_000;
+        let started = std::time::Instant::now();
+        for _ in 0..N {
+            let hit = cache.get(&query, now).await;
+            std::hint::black_box(hit);
+        }
+        let elapsed = started.elapsed();
+        println!(
+            "cache get single key: {:?}/op ({} ops in {:?})",
+            elapsed / N as u32,
+            N,
+            elapsed
+        );
     }
 }

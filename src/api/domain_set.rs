@@ -300,7 +300,7 @@ async fn stats(State(state): State<Arc<ServeState>>) -> Json<AdblockStats> {
 
     // 从查询日志环形缓冲聚合（最近 N 条，与 /api/stats 同模式）
     let ring = state.app.query_log();
-    let q = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let q = ring.lock();
 
     let mut domains: std::collections::HashMap<String, u64> = Default::default();
     let mut clients: std::collections::HashMap<String, u64> = Default::default();

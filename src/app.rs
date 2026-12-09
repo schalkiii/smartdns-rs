@@ -1,4 +1,4 @@
-use std::sync::Mutex as StdMutex;
+use parking_lot::Mutex as StdMutex;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::DerefMut,

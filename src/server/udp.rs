@@ -9,6 +9,8 @@ use tokio_util::sync::CancellationToken;
 ///
 /// 收包是同步 syscall，单个循环只能用一个核；多开几个循环让内核把数据包
 /// 分发给不同任务，才能吃满多核（与 C 版多线程事件循环的意图一致）。
+/// 实测 16 个循环已接近本机回环 UDP 的吞吐平台，继续增加只提高 CPU 占用，
+/// 默认按可用并行度取值并封顶 16；可用 SMARTDNS_UDP_RECV_LOOPS 覆盖。
 const MAX_RECV_LOOPS: usize = 16;
 
 /// 单个接收循环最多保留的在途请求数，防止上游变慢时无限堆积。
@@ -21,9 +23,14 @@ pub fn serve(socket: net::UdpSocket, handler: DnsHandle) -> CancellationToken {
     let stop_handle = CancellationToken::new();
     let socket = Arc::new(socket);
 
-    let loops = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    let loops = std::env::var("SMARTDNS_UDP_RECV_LOOPS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
         .clamp(1, MAX_RECV_LOOPS);
 
     for _ in 0..loops {

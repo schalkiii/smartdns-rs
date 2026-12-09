@@ -1,5 +1,6 @@
+use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::{Json, extract::Query, extract::State};
 use serde::Serialize;
@@ -125,7 +126,7 @@ fn aggregate(
     ring: &Arc<Mutex<VecDeque<crate::dns_mw_audit::QueryLogEntry>>>,
     classify: impl Fn(&crate::dns_mw_audit::QueryLogEntry) -> Option<String>,
 ) -> Vec<NameCount> {
-    let q = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let q = ring.lock();
     let mut map: HashMap<String, (u64, f64)> = HashMap::new();
     for e in q.iter() {
         if let Some(key) = classify(e) {
