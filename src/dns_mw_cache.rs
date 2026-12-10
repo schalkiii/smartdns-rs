@@ -1913,4 +1913,99 @@ mod tests {
             elapsed
         );
     }
+
+    /// 缓存命中链路的微基准拆分：读取、深拷贝、编码、查询日志入队。
+    /// `cargo test --release bench_cache_hit_breakdown -- --ignored --nocapture`
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore]
+    async fn bench_cache_hit_breakdown() {
+        use std::borrow::Cow;
+        use std::collections::VecDeque;
+
+        let lookup = create_lookup(
+            "hot.cache.example.",
+            RData::A("192.0.2.1".parse().unwrap()),
+            3000,
+        );
+        let cache = DnsCache::new(32_768, false, 0, 5, 0);
+        let query = lookup.data.query().clone();
+        let now = Instant::now();
+        cache
+            .insert_records(
+                query.clone(),
+                lookup.data.record_iter().cloned(),
+                now,
+                "default",
+            )
+            .await;
+
+        let hit = cache.get(&query, now).await.unwrap().0;
+        assert_eq!(hit.answers().len(), 1);
+
+        const GET_N: usize = 200_000;
+        let started = std::time::Instant::now();
+        for _ in 0..GET_N {
+            let hit = cache.get(&query, now).await;
+            std::hint::black_box(hit);
+        }
+        let get_elapsed = started.elapsed();
+
+        const CLONE_N: usize = 200_000;
+        let started = std::time::Instant::now();
+        for _ in 0..CLONE_N {
+            let mut response = hit.clone();
+            response.set_max_ttl(300);
+            std::hint::black_box(response);
+        }
+        let clone_elapsed = started.elapsed();
+
+        const ENCODE_N: usize = 200_000;
+        let started = std::time::Instant::now();
+        for _ in 0..ENCODE_N {
+            std::hint::black_box(hit.message().to_vec().unwrap());
+        }
+        let encode_elapsed = started.elapsed();
+
+        const LOG_N: usize = 200_000;
+        let ring = std::sync::Arc::new(parking_lot::Mutex::new(VecDeque::with_capacity(1000)));
+        let started = std::time::Instant::now();
+        for _ in 0..LOG_N {
+            let entry = crate::dns_mw_audit::QueryLogEntry {
+                time: chrono::Local::now(),
+                client: "127.0.0.1:53000".to_string(),
+                domain: "hot.cache.example.".to_string(),
+                query_type: RecordType::A,
+                elapsed_ms: 0.05,
+                result: true,
+                speed_ms: None,
+                source: Cow::Borrowed("Cache"),
+                blocked: false,
+            };
+            let mut q = ring.lock();
+            q.push_back(entry);
+            if q.len() > 1000 {
+                q.pop_front();
+            }
+        }
+        let log_elapsed = started.elapsed();
+
+        const NOW_N: usize = 200_000;
+        let started = std::time::Instant::now();
+        for _ in 0..NOW_N {
+            std::hint::black_box(chrono::Local::now());
+        }
+        let now_elapsed = started.elapsed();
+
+        let per_op = |elapsed: std::time::Duration, n: usize| {
+            format!(
+                "{:.3} us/op",
+                elapsed.as_secs_f64() * 1_000_000.0 / n as f64
+            )
+        };
+        println!("cache get:       {}", per_op(get_elapsed, GET_N));
+        println!("response clone:  {}", per_op(clone_elapsed, CLONE_N));
+        println!("message encode:  {}", per_op(encode_elapsed, ENCODE_N));
+        println!("query log push:  {}", per_op(log_elapsed, LOG_N));
+        println!("local now:       {}", per_op(now_elapsed, NOW_N));
+    }
 }
