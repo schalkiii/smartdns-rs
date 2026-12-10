@@ -236,6 +236,14 @@ Z:\rust_target\bench\udp_load.exe --server 127.0.0.1:15360 --clients 64 --inflig
 `B2B09A33751B80E433E8D07F8B322D3306E07C03976EA04207F27EEF755B8B83`，旧文件
 备份为 `smartdns.exe.bak-20261210-before-5ef679f`。
 
+第 5 轮的 release SHA256 为
+`B6146EBE64CE2A107AAA9F1739D37E9082E1A6ED8CEB69CD9D02F250F40B4D19`，提交
+`6210276`，旧文件备份为 `smartdns.exe.bak-20261210-before-querylog`。部署后
+PID 66116 监听 9053，`/api/version` 返回 `0.13.9`，查询日志接口返回的
+`query_type` / `result` / `source` 仍是原来的字符串。普通权限 shell 不能停止
+生产进程（会报拒绝访问），脚本会在停止前完成备份并中止，服务不中断；实际部署
+用提权 PowerShell 执行。
+
 第 2 轮的 A/B 复测受同机其他构建影响波动较大（基线 136k–217k QPS，新版
 184k–210k QPS），不能作为新的性能结论；固定 A/B 仍以本轮前面的 164.5k 对
 166.7k–168.4k 为准，约提升 1.3%–2.3%。第 3 轮的缓存数字是在同一台机器上
