@@ -55,7 +55,7 @@ async fn query_log(
                 return false;
             }
             if let Some(t) = &params.qtype
-                && e.query_type.to_uppercase() != t.to_uppercase()
+                && e.query_type.to_string().to_uppercase() != t.to_uppercase()
             {
                 return false;
             }

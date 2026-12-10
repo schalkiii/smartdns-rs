@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
 use std::io::Write;
@@ -10,6 +11,7 @@ use std::time::Instant;
 use chrono::prelude::*;
 use parking_lot::Mutex;
 use serde::Serialize;
+use serde::Serializer;
 use smallvec::SmallVec;
 use tokio::sync::mpsc::{self, Sender};
 
@@ -23,18 +25,52 @@ use crate::middleware::*;
 pub const QUERY_LOG_MAX: usize = 1000;
 
 /// WebUI 查询日志条目（内存环形缓冲，非持久化）。
+///
+/// 热路径字段尽量不分配：`result` 用 bool、`query_type` 用枚举、`source`
+/// 用 Cow；它们只在 WebUI 序列化时才变成字符串。
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryLogEntry {
     pub time: DateTime<Local>,
     pub client: String,
     pub domain: String,
-    pub query_type: String,
+    #[serde(serialize_with = "serialize_record_type")]
+    pub query_type: crate::libdns::proto::rr::RecordType,
     pub elapsed_ms: f64,
-    pub result: String,
+    #[serde(serialize_with = "serialize_result")]
+    pub result: bool,
     pub speed_ms: Option<f64>,
-    pub source: String,
+    pub source: Cow<'static, str>,
     /// address 拦截规则（含 adblock 订阅）命中标记
     pub blocked: bool,
+}
+
+fn serialize_result<S>(result: &bool, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(if *result { "success" } else { "failed" })
+}
+
+fn serialize_record_type<S>(
+    record_type: &crate::libdns::proto::rr::RecordType,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&record_type.to_string())
+}
+
+/// `LookupFrom` 的展示文本：Cache/Static 直接借静态串，只有带名字的
+/// Server/Zone 才分配；避免每个缓存命中都 format 一次。
+fn source_label(source: &LookupFrom) -> Cow<'static, str> {
+    match source {
+        LookupFrom::None => Cow::Borrowed("None"),
+        LookupFrom::Cache => Cow::Borrowed("Cache"),
+        LookupFrom::Static => Cow::Borrowed("Static"),
+        LookupFrom::Zone(name) => Cow::Owned(format!("Zone: {name}")),
+        LookupFrom::Server(name) => Cow::Owned(format!("Server: {name}")),
+    }
 }
 
 impl From<&DnsAuditRecord> for QueryLogEntry {
@@ -43,19 +79,15 @@ impl From<&DnsAuditRecord> for QueryLogEntry {
             time: a.date,
             client: a.client.clone(),
             domain: a.query.name().to_utf8(),
-            query_type: a.query.query_type().to_string(),
+            query_type: a.query.query_type(),
             elapsed_ms: a.elapsed.as_secs_f64() * 1000.0,
-            result: if a.result_ok {
-                "success".to_string()
-            } else {
-                "failed".to_string()
-            },
+            result: a.result_ok,
             speed_ms: if a.speed.is_zero() {
                 None
             } else {
                 Some(a.speed.as_secs_f64() * 1000.0)
             },
-            source: format!("{:?}", a.lookup_source),
+            source: source_label(&a.lookup_source),
             blocked: a.blocked,
         }
     }
@@ -128,19 +160,15 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsAuditMiddl
                 time: now,
                 client: req.src().to_string(),
                 domain: req.query().original().name().to_utf8(),
-                query_type: req.query().query_type().to_string(),
+                query_type: req.query().query_type(),
                 elapsed_ms: duration.as_secs_f64() * 1000.0,
-                result: if res.is_ok() {
-                    "success".to_string()
-                } else {
-                    "failed".to_string()
-                },
+                result: res.is_ok(),
                 speed_ms: if ctx.fastest_speed.is_zero() {
                     None
                 } else {
                     Some(ctx.fastest_speed.as_secs_f64() * 1000.0)
                 },
-                source: format!("{:?}", ctx.source),
+                source: source_label(&ctx.source),
                 blocked: ctx.blocked,
             };
 

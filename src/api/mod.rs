@@ -699,11 +699,11 @@ mod tests {
             time: chrono::Local::now(),
             client: client.to_string(),
             domain: domain.to_string(),
-            query_type: qtype.to_string(),
+            query_type: qtype.parse().unwrap(),
             elapsed_ms: 1.0,
-            result: "success".to_string(),
+            result: true,
             speed_ms: None,
-            source: "Cache".to_string(),
+            source: std::borrow::Cow::Borrowed("Cache"),
             blocked: false,
         };
         {
@@ -722,6 +722,9 @@ mod tests {
         assert_eq!(json["total"], 1, "filters should match one entry: {json}");
         assert_eq!(json["data"].as_array().map(Vec::len), Some(1));
         assert_eq!(json["data"][0]["domain"], "ads.example.com");
+        assert_eq!(json["data"][0]["query_type"], "A");
+        assert_eq!(json["data"][0]["result"], "success");
+        assert_eq!(json["data"][0]["source"], "Cache");
 
         let (status, body) = api.get("/api/query-log?limit=0&offset=99").await;
         assert_eq!(status, StatusCode::OK);

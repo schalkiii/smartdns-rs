@@ -180,7 +180,7 @@ async fn clients(
 #[get("/stats/query-types", tag = "Stats")]
 async fn query_types(State(state): State<Arc<ServeState>>) -> Json<Vec<NameCount>> {
     let ring = state.app.query_log();
-    let v = aggregate(&ring, |e| Some(e.query_type.clone()));
+    let v = aggregate(&ring, |e| Some(e.query_type.to_string()));
     Json(v)
 }
 
@@ -188,17 +188,18 @@ async fn query_types(State(state): State<Arc<ServeState>>) -> Json<Vec<NameCount
 mod tests {
     use super::*;
     use crate::dns_mw_audit::QueryLogEntry;
+    use crate::libdns::proto::rr::RecordType;
 
     fn entry(domain: &str, client: &str, query_type: &str, elapsed_ms: f64) -> QueryLogEntry {
         QueryLogEntry {
             time: chrono::Local::now(),
             client: client.to_string(),
             domain: domain.to_string(),
-            query_type: query_type.to_string(),
+            query_type: query_type.parse().unwrap(),
             elapsed_ms,
-            result: "success".to_string(),
+            result: true,
             speed_ms: None,
-            source: "test".to_string(),
+            source: "test".into(),
             blocked: false,
         }
     }
@@ -236,7 +237,7 @@ mod tests {
             entry("keep.com", "c2", "AAAA", 2.0),
         ])));
         let ranked = aggregate(&ring, |e| {
-            (e.query_type == "AAAA").then(|| e.domain.clone())
+            (e.query_type == RecordType::AAAA).then(|| e.domain.clone())
         });
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].name, "keep.com");
