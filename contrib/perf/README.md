@@ -48,6 +48,23 @@ Useful knobs:
 - `--repeats`: repeats each scenario and uses median values to reduce run-to-run
   noise
 
+## Soak / overload check
+
+`soak_udp.ps1` starts an isolated smartdns on a non-production port, runs the
+UDP load generator for a fixed duration, samples working set/private memory and
+process CPU every 0.5 s, then sends one validated query after the load stops.
+It writes `soak-result.json` and exits non-zero if any check fails.
+
+```powershell
+# steady load: 64 clients, 16 in flight, 60 seconds
+pwsh -File contrib/perf/soak_udp.ps1 -Seconds 60 -Clients 64 -Inflight 16
+
+# overload: 128 clients, 64 in flight, 30 seconds
+pwsh -File contrib/perf/soak_udp.ps1 -Seconds 30 -Clients 128 -Inflight 64
+```
+
+The script refuses to run on port 9053 and only stops the process it started.
+
 ## Compare two branches (or binaries)
 
 ```bash
