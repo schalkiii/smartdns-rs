@@ -367,10 +367,17 @@ let servers = cfg.servers();
 
 ### UDP 收包热路径（改 `src/server/udp.rs` 必读）
 
-UDP 服务按 CPU 数（上限 8）开多个 `recv_loop`，每个请求处理完**直接在同一个
-socket 上 `send_to`**。不要再改回经 `UdpStream` 的 mpsc 通道统一收/发：那是单点
-串行，实测把吞吐压到约 5.4 万 QPS（C 版的三分之一）；现结构同机 dnsperf 实测
-27–31 万 QPS，高于 C 版。细节与复现命令见 `docs/PARITY-AND-PERF-2026-12-02.md`。
+UDP 服务默认按可用并行度开 `recv_loop`，封顶 16 个
+（`MAX_RECV_LOOPS`，可用 `SMARTDNS_UDP_RECV_LOOPS` 覆盖）。每个循环自己维护一个
+`FuturesUnordered` 在途集合，单循环最多 1024 条（`MAX_INFLIGHT`），不为每个包单独
+派生 Tokio 任务。收到的请求通过 `DnsHandle` 进入容量 65536 的中央有界队列，由
+`app.rs` 的请求循环按 256 条一批取出，前台并发 64、后台预取并发 12；处理完的应答
+经 oneshot 回到原接收循环，再在同一个 socket 上 `send_to`。
+
+不要再改回经 `UdpStream` 的 mpsc 通道统一收/发：那是单点串行，实测把吞吐压到约
+5.4 万 QPS（C 版的三分之一）。当前结构同机 dnsperf 实测 27–31 万 QPS，高于 C 版。
+第 8 轮验证过多条中央请求队列（`SMARTDNS_APP_QUEUES`）没有稳定收益，已回退，
+细节与复现命令见 `docs/PERF-BASELINE-2026-12-09.md`。
 
 `[profile.release]` 用 `opt-level = 3`。改回 `"z"` 会让吞吐再降约 8%（换 4MB
 体积），没有新的压测数据不要动。
