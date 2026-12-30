@@ -517,12 +517,16 @@ fn negative_ttl(resp: &DnsResponse) -> Duration {
 /// 从否定错误（NXDOMAIN / NODATA）构造可缓存的否定 `DnsResponse`。
 ///
 /// 与 `app.rs` 最终的错误→响应转换逻辑保持一致：
-/// - `NXDOMAIN`：返回 `NXDOMAIN` 响应码（域名不存在）。
+/// - `NXDOMAIN`：返回 `NXDOMAIN` 响应码（域名不存在），上游携带 SOA 时保留权威段。
 /// - `NODATA` 且携带 SOA：返回 `NOERROR` + SOA 权威段。
 /// - 其余（无 SOA 的 referral / 普通失败）：返回 `None`，不缓存
 ///   （RFC 2308 指出无 SOA 的否定响应不应缓存，避免否定响应无限循环）。
 fn negative_response_from_error(err: &DnsError, query: &Query) -> Option<DnsResponse> {
     if err.is_nx_domain() {
+        if let Some(mut with_soa) = err.as_soa(query) {
+            with_soa.set_response_code(ResponseCode::NXDomain);
+            return Some(with_soa);
+        }
         let mut res = DnsResponse::new_with_max_ttl(query.to_owned(), Vec::new());
         res.set_response_code(ResponseCode::NXDomain);
         return Some(res);
@@ -1510,6 +1514,39 @@ mod tests {
             count > 0 && count < 200,
             "应发生淘汰，实际 entry_count={count}"
         );
+    }
+
+    #[test]
+    fn test_negative_response_from_error_nxdomain_keeps_rcode_and_soa() {
+        use crate::libdns::proto::rr::Record;
+        use crate::libdns::proto::rr::rdata::SOA;
+        use crate::libdns::proto::{AuthorityData, ProtoErrorKind};
+
+        let name: Name = "missing.example.com.".parse().unwrap();
+        let query = Query::query(name.clone(), RecordType::A);
+        let soa = Record::from_rdata(name, 300, SOA::default_soa());
+        let nx_err: crate::dns_error::LookupError = ProtoErrorKind::NoRecordsFound(
+            AuthorityData::new(
+                Box::new(query.clone()),
+                Some(Box::new(soa)),
+                true,
+                true,
+                None,
+            )
+            .into(),
+        )
+        .into();
+        let nx_resp = negative_response_from_error(&nx_err, &query).expect("NXDOMAIN cached");
+        assert_eq!(nx_resp.response_code(), ResponseCode::NXDomain);
+        assert!(!nx_resp.authorities().is_empty(), "SOA authority preserved");
+
+        // NODATA 不能被误判为 NXDOMAIN。
+        let nodata_err: crate::dns_error::LookupError = ProtoErrorKind::NoRecordsFound(
+            AuthorityData::new(Box::new(query.clone()), None, true, false, None).into(),
+        )
+        .into();
+        let nodata_resp = negative_response_from_error(&nodata_err, &query);
+        assert!(nodata_resp.is_none(), "NODATA without SOA is not cached");
     }
 
     #[test]

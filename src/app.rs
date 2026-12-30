@@ -950,6 +950,13 @@ async fn process(
 
                                 match res {
                                     Ok(lookup) => {
+                                        // 缓存命中/否定缓存转换出的 NXDOMAIN 以 Ok(DnsResponse) 返回，
+                                        // 其 rcode 在 lookup 自身 header 中；下方 into_message 会用
+                                        // response_header 覆盖整份 header，这里需同步 NXDomain 码。
+                                        if lookup.response_code() == ResponseCode::NXDomain {
+                                            response_header
+                                                .set_response_code(ResponseCode::NXDomain);
+                                        }
                                         let record_count = lookup.record_iter().count();
                                         let from_cache = lookup.is_from_cache();
                                         log::debug!(

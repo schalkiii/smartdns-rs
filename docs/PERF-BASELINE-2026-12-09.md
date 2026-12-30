@@ -876,6 +876,113 @@ inflight 4，每边 n=2，免预热 4s 窗口）：改前改后客户端成功�
 - 其余候选：hickory `NameServerState` 任意 `Err` 置 Failed 重连缓解、UDP 上游
   socket 复用、域集订阅刷新后多次 `app.reload()`。
 
+## 第 14 轮：修复上游真实 NXDOMAIN 到客户端被改写为 NODATA 或 ServFail（2026-12-31）
+
+本轮为正确性修复（遵循「先正确再快」），指标为 wire 级 DNS rcode 与权威段
+计数，不宣称吞吐或延迟提速。
+
+### 14.1 目标
+
+让上游真实返回的 NXDOMAIN（hickory 转成 `Proto(NoRecordsFound{NXDomain})`）
+在客户端 wire 响应中保持 `rcode=3 (NXDomain)` 并保留 SOA 权威段，而不是变成
+`rcode=0`（NODATA）或 `rcode=2 (SERVFAIL)`；同时保证真实 NODATA 仍为 `rcode=0`。
+
+### 14.2 基线与根因源码定位
+
+- 改前二进制：第 12 轮 release（`6a77b3f` 提交同源构建，备份
+  `artifacts/perf/smartdns-r6-before.exe`），SHA256
+  `666d3ef81d18bf199a9f78b09e3323b0e0f1206fa73e6738a306ce84cdf23059`。
+- 改后二进制：本轮最终 release，SHA256
+  `36d376e5876a508d76395aab07efe53343b0caa899385b50b4ad7cff3de58d99`。
+- 根因链（源码实证）：
+  1. hickory 把无 answer 的 NXDOMAIN 响应转成
+     `Err(Proto(NoRecordsFound{response_code: NXDomain}))`。
+  2. `LookupError::is_nx_domain()` 原只匹配 `ResponseCode(NXDomain)` 变体，
+     `response_code()` 原也只对 `ResponseCode` 变体返回 `Some`。
+  3. `app.rs` 错误分支因此不设 NXDOMAIN 码：上游带 SOA 时 `as_soa` 返回 SOA
+     应答，而 `response_header` 保持 `NoError(0)`，wire 变 NODATA；无 SOA 时
+     落入 `None` 分支被强制改成 `ServFail(2)`。
+  4. 开启 `cache-negative` 时，`dns_mw_cache.rs` 的
+     `negative_response_from_error` 同样因 `is_nx_domain()` 为假而落入
+     `as_soa`，把 NXDOMAIN 按 NODATA（rcode=0）写入缓存。进一步实测还发现
+     `app.rs` 的 `Ok(lookup)` 分支未把 `lookup` 自身的 NXDomain rcode 同步到
+     `response_header`，导致 `Ok(neg_resp)`（否定缓存结果）也被覆盖成 rcode=0。
+
+### 14.3 测量体检 7 问
+
+1. 压测端是否先饱和：本测试测协议正确性，不压吞吐上限。
+2. 两边是否调优：两边同一 `cache-size 0` / `1024` 配置、同一脚本与上游端口，
+   每场景独立新进程。
+3. 是否超物理上限：不适用（rcode 离散计数，60/60 确定）。
+4. 报错统计：直接按 wire 响应 header `rcode`（0/2/3 与超时）和 `nscount` 分类
+   计数，无模糊口径。
+5. 可复现性：改前测两轮（加 NODATA 对照前后各跑一次）结果完全一致，均为
+   60/60 同分布；改后 60/60 全部目标 rcode。
+6. 端到端占比：客户端 UDP socket 直连 smartdns 监听端口（15680），走完整
+   middleware 链（含 `fastest-response`、缓存中间件与 `app.rs` 报文封装）。
+7. 工作是否真实发生：前 40 个查询用带时间戳的唯一域名绕过缓存，后 20 个用
+   固定域名重复查询覆盖缓存写入/命中路径；上游为自写 Python UDP mock，分别
+   返回 NXDOMAIN+SOA（15741/15742）、NXDOMAIN 无 SOA（15743）、NODATA+SOA
+   （15744），查询类型交替 A 与 TXT。
+
+### 14.4 本轮改动
+
+最小单变量（NXDOMAIN 识别与透传），只改 3 个文件的相关几行：
+
+- `src/dns_error.rs`：`is_nx_domain()` 增加识别 `Proto(NoRecordsFound)` 中
+  `response_code == NXDomain` 的形态；`response_code()` 仅对该 NXDOMAIN 形态
+  额外返回 `Some(NXDomain)`（其它 `NoRecordsFound` 如 ServFail/NODATA 仍返回
+  `None`，不改变既有日志分支与 `dns_mw` ACL 测试语义）。这样 `app.rs` 无 SOA
+  时走 `code.is_some()` 分支保留 header 的 NXDomain 码而不再被改写成 ServFail。
+- `src/app.rs`：`Ok(lookup)` 分支若 `lookup.response_code() == NXDomain` 则同步
+  到 `response_header`，保证否定缓存/缓存命中的 NXDOMAIN 不被 header 覆盖回 0。
+- `src/dns_mw_cache.rs`：`negative_response_from_error` 在 `is_nx_domain()` 为真
+  且 `as_soa` 有值时复用该 SOA 应答并 `set_response_code(NXDomain)`，使缓存的
+  NXDOMAIN 也带 SOA 权威段与正确 negative TTL（而非丢 SOA 用默认 600s）。
+
+### 14.5 正确性验证
+
+- 扩展单测 `dns_error::tests::test_is_nx_domain`：新增 `NoRecords::new` 的
+  NXDOMAIN、`AuthorityData` 带 SOA 的 NXDOMAIN 两种形态识别；并断言
+  `NoError`/`ServFail`/`Refused` 的 `NoRecordsFound` 既不判 NXDOMAIN 也不改变
+  `response_code()`（返回 `None`）。
+- 新增 `test_negative_response_from_error_nxdomain_keeps_rcode_and_soa`：
+  验证 NXDOMAIN 缓存构造返回 rcode=NXDomain 且保留 SOA authority，而无 SOA 的
+  NODATA 不被缓存、也不误判为 NXDOMAIN。
+- 全量门禁（无并行负载）：`cargo fmt --check`、
+  `cargo clippy --all-targets -- -D warnings` 通过；
+  `cargo test --workspace` 单测 477 passed / 0 failed（14 ignored），
+  e2e 3 passed / 0 failed。
+
+### 14.6 改前/改后（wire 级实测，脚本 `artifacts/perf/wire_nx_check.py`）
+
+每场景 60 个查询（40 唯一域名 + 20 固定域名重复，A/TXT 交替）：
+
+| 场景（上游回包 / 缓存配置） | 改前 rcode 分布（nscount） | 改后 rcode 分布（nscount） |
+| :--- | :--- | :--- |
+| NXDOMAIN+SOA，cache-size 0 | 60 次全 rcode=0（ns=1） | 60 次全 rcode=3（ns=1） |
+| NXDOMAIN+SOA，cache-size 1024 + cache-negative yes | 60 次全 rcode=0（ns=1） | 60 次全 rcode=3（ns=1） |
+| NXDOMAIN 无 SOA，cache-size 0 | 60 次全 rcode=2（ns=0） | 60 次全 rcode=3（ns=0） |
+| NODATA+SOA 对照，cache-size 0 | 60 次全 rcode=0（ns=1） | 60 次全 rcode=0（ns=1） |
+| NODATA+SOA 对照，cache-size 1024 | 60 次全 rcode=0（ns=1） | 60 次全 rcode=0（ns=1） |
+
+### 14.7 结论
+
+**保留。** 改前上游 NXDOMAIN 在常规（带 SOA）情况下 100% 被客户端看成 NODATA
+（域名存在但无此类型记录），无 SOA 时 100% 看成 SERVFAIL；改后所有 NXDOMAIN
+场景均返回 rcode=3，且 NODATA 对照两边保持 60/60 rcode=0 不变，无误伤。改动
+为协议正确性修复，性能吞吐不在本轮宣称范围内。
+
+### 14.8 未达成与下一轮
+
+- 下一轮候选：
+  1. UDP 未命中转发链路 hickory `NameServerState` 遇 `Err` 置 Failed 触发重连
+     与每查询临时 UDP socket 的开销量化（在 UDP 并发 24 基线上找下一个可量化
+     的单变量吞吐/CPU 瓶颈，避免凭感觉改代码）。
+  2. `fastest-response` 下 `ns_query_per_client_ok` 实测约 2.39–2.57（理论 3
+     上游各查 1 次），查明窗口后完成/去重/冷却跳过占比，确认无隐藏漏发。
+  3. 域集订阅刷新成功后多次 `app.reload()` 整配置重建问题。
+
 ## 这组数字说明什么
 
 1. **单查询 49 µs CPU 太高。** 一个静态 A 记录应答不需要这么多计算，主要开销在

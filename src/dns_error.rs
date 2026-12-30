@@ -39,14 +39,29 @@ impl PartialEq for LookupError {
 
 impl LookupError {
     pub fn is_nx_domain(&self) -> bool {
-        matches!(self, Self::ResponseCode(resc) if resc.eq(&ResponseCode::NXDomain))
+        match self {
+            Self::ResponseCode(resc) => resc.eq(&ResponseCode::NXDomain),
+            // 真实上游 NXDOMAIN 无应答时被 hickory 转成 Proto(NoRecordsFound{NXDomain})，
+            // 不识别这一形态会让 NXDOMAIN 在缓存与 app 错误分支退化成 NODATA(rcode=0)。
+            Self::Proto(err) => matches!(
+                err.kind(),
+                ProtoErrorKind::NoRecordsFound(NoRecords {
+                    response_code: ResponseCode::NXDomain,
+                    ..
+                })
+            ),
+            _ => false,
+        }
     }
 
-    /// 若错误本身携带 DNS 响应码（如 ACL 拒绝），返回该响应码。
+    /// 若错误本身携带 DNS 响应码（如 ACL 拒绝或上游 NXDOMAIN），返回该响应码。
     #[inline]
     pub fn response_code(&self) -> Option<ResponseCode> {
         match self {
             Self::ResponseCode(code) => Some(*code),
+            // 仅对 NXDOMAIN 返回码：避免 app.rs 在 NXDOMAIN 无 SOA 时落入 None 分支改写成 ServFail；
+            // 其它 NoRecordsFound（如 ServFail/NODATA）保持原有分支与日志行为不变。
+            Self::Proto(_) if self.is_nx_domain() => Some(ResponseCode::NXDomain),
             _ => None,
         }
     }
@@ -134,6 +149,54 @@ mod tests {
         assert!(LookupError::ResponseCode(ResponseCode::NXDomain).is_nx_domain());
         assert!(!LookupError::ResponseCode(ResponseCode::ServFail).is_nx_domain());
         assert!(!LookupError::NameExists.is_nx_domain());
+
+        // 真实上游 hickory Proto(NoRecordsFound) 形态的 NXDOMAIN 必须同样识别为 NXDOMAIN。
+        let query = Query::query(
+            Name::from_ascii("missing.example.com.").unwrap(),
+            RecordType::A,
+        );
+        let nx_proto: LookupError =
+            ProtoErrorKind::NoRecordsFound(NoRecords::new(query.clone(), ResponseCode::NXDomain))
+                .into();
+        assert!(nx_proto.is_nx_domain());
+        assert_eq!(nx_proto.response_code(), Some(ResponseCode::NXDomain));
+
+        // 携带 SOA 的 NXDOMAIN（权威上游常见形态，经 AuthorityData 转换）同样识别。
+        let soa = Record::from_rdata(
+            query.name().to_owned(),
+            300,
+            crate::libdns::proto::rr::rdata::SOA::default_soa(),
+        );
+        let auth_nx: LookupError = ProtoErrorKind::NoRecordsFound(
+            AuthorityData::new(
+                Box::new(query.clone()),
+                Some(Box::new(soa)),
+                true,
+                true,
+                None,
+            )
+            .into(),
+        )
+        .into();
+        assert!(auth_nx.is_nx_domain());
+        assert_eq!(auth_nx.response_code(), Some(ResponseCode::NXDomain));
+        assert!(auth_nx.as_soa(&query).is_some());
+
+        // NODATA 与 ServFail 的 NoRecordsFound 不得误判为 NXDOMAIN 或改变原有 response_code 语义。
+        for other in [
+            ResponseCode::NoError,
+            ResponseCode::ServFail,
+            ResponseCode::Refused,
+        ] {
+            let err: LookupError =
+                ProtoErrorKind::NoRecordsFound(NoRecords::new(query.clone(), other)).into();
+            assert!(!err.is_nx_domain(), "rcode={other:?} must not be NXDOMAIN");
+            assert_eq!(
+                err.response_code(),
+                None,
+                "rcode={other:?} response_code unchanged"
+            );
+        }
     }
 
     #[test]
