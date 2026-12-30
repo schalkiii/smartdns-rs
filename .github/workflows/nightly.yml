@@ -26,5 +26,5 @@ jobs:
     with:
       # macOS 不参与 nightly：托管 runner 抽不到时 job 会被 cancelled，而
       # continue-on-error 对 cancelled 无效，会把整轮 nightly 判红并连带跳过 build-docker。
-      # darwin 的日常编译验证由 nightly-macos.yml 独立承担，失败只影响它自己。
+      # darwin 编译验证由 build.yml 发版或 nightly-macos.yml 手动触发承担。
       include_macos: false

@@ -1,18 +1,14 @@
 # .github/workflows/nightly-macos.yml
 #
-# darwin 的日常编译验证。独立于 nightly.yml：GitHub 托管的 macOS runner 会间歇性
-# 分配不到（排队后被 cancelled，runner_id=0、steps=0），而被 cancelled 的 job 会让
-# 整个 run 判失败，continue-on-error 救不回来。放在独立 workflow 里，它抽风只红自己，
-# 不会连带 Nightly builds 和 ghcr 镜像。
+# darwin 的编译验证（仅手动触发）。
 #
-# 发版时 darwin 仍由 build.yml 的 build-macos job 强制构建（include_macos 默认 true），
-# 缺包就不发布；这里只负责“提前一天发现 macOS 编译坏了”。
+# 原先每天定时运行，但 GitHub 托管的 macOS runner 经常分配不到（排队后被 cancelled，
+# runner_id=0、steps=0），最近 10 次定时运行有 5 次因此失败，故关闭定时调度、只保留
+# workflow_dispatch 供发版前手动检查。发版时 darwin 仍由 build.yml 的 build-macos
+# job 强制构建（include_macos 默认 true），缺包就不发布。
 name: Nightly macOS
 
 on:
-  schedule:
-    # 与 nightly.yml（03:30 UTC）错开，避免两个 run 同时抢 macOS 池。
-    - cron: '30 5 * * *'
   workflow_dispatch:
 
 concurrency:

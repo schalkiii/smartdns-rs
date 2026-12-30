@@ -20,11 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-apple-darwin
-            # 显式用 Intel 池：macos-latest（现指向 macos-26）在 2026-10-30 连续一小时
-            # 分配不到 runner（任务空转 15 分钟后被取消，runner_id=0、steps=0）。
-            # macos-15-intel 与 build.yml 的 x86_64 目标同池，测试直接原生运行。
-            os: macos-15-intel
+          # 不排 macOS 测试：GitHub 托管的 macOS runner 经常分配不到，空转约 15 分钟后
+          # 被 cancelled（continue-on-error 对 cancelled 无效），直接把整个 Test 判红。
+          # macOS 编译验证改为 build.yml 发版或 nightly-macos.yml 手动触发。
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           - target: x86_64-unknown-linux-musl
@@ -95,10 +93,9 @@ jobs:
           # - target: i686-pc-windows-gnu  # error: linker `i686-w64-mingw32-gcc` not found
           #   os: windows-latest
           #   archive: zip
-          # macOS 目标不在此重复打包：一次 push 若同时排 test + cleanliness + compatibility
-          # 三个 macOS 任务，runner 抢不到时空转 15 分钟就被取消（runner_id=0、steps=0），
-          # 整个 run 判失败。两个 darwin 目标的编译与打包由 build.yml 在发版时验证，
-          # 这里保留上面的 test x86_64-apple-darwin 覆盖 macOS 运行时行为。
+          # macOS 目标不在此重复打包，test 矩阵也已移除 macOS：GitHub 托管的 macOS
+          # runner 抢不到时空转约 15 分钟就被取消（runner_id=0、steps=0），会把整个
+          # run 判失败。两个 darwin 目标的编译与打包由 build.yml 在发版时验证。
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz tar.xz tar.zst
