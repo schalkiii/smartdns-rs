@@ -735,8 +735,17 @@ mod name_server {
             self.fail_streak.store(0, Ordering::Relaxed);
         }
 
-        /// 记录一次失败：递增计数并刷新最近失败时间。
-        fn record_failure(&self) {
+        /// 记录一次失败：仅在本次尝试发出后没有任何其它成功完成时，才递增连续失败计数
+        /// 并刷新最近失败时间。
+        ///
+        /// 高并发下不同请求在途窗口重叠：若一次 3s 超时在途期间已有大量查询成功返回，
+        /// 说明上游链路仍然存活，该超时只是孤立丢包，不能与同批其它超时拼成“连续失败”
+        /// 误触发 30s 熔断（否则 99.97% 成功率的上游也会因同刻到期的丢包批量进入冷却）。
+        /// 串行查询或上游彻底无响应（期间无任何成功）时，行为与原连续失败阈值完全一致。
+        fn record_failure(&self, success_at_start: u64) {
+            if self.success_count.load(Ordering::Relaxed) != success_at_start {
+                return;
+            }
             self.fail_streak.fetch_add(1, Ordering::Relaxed);
             *self.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
@@ -909,6 +918,7 @@ mod name_server {
                 };
                 // 应用层总超时：包裹底层 send，连 TCP/TLS/QUIC 的连接建立阶段也受约束。
                 // 上游不可达时单个查询最多挂 NS_QUERY_TIMEOUT，而不是分钟级。
+                let success_at_start = self.success_count.load(Ordering::Relaxed);
                 let res = match tokio::time::timeout(NS_QUERY_TIMEOUT, {
                     let ns = &self.connection;
                     ns.send(req.clone()).first_answer()
@@ -937,7 +947,7 @@ mod name_server {
                         let took = start.elapsed();
                         match response.response_code() {
                             ResponseCode::ServFail | ResponseCode::Refused => {
-                                self.record_failure();
+                                self.record_failure(success_at_start);
                                 self.record_failure_time(took);
                             }
                             _ => {
@@ -986,7 +996,7 @@ mod name_server {
                             self.record_success();
                             self.record_success_time(took);
                         } else {
-                            self.record_failure();
+                            self.record_failure(success_at_start);
                             self.record_failure_time(took);
                         }
                         return Err(err.into());
@@ -1444,6 +1454,126 @@ mod tests {
         assert_eq!(ns.query_count(), NS_FAIL_THRESHOLD as u64);
 
         server.await.unwrap();
+    }
+
+    /// 每个报文独立 spawn 回复任务的 UDP mock：`bad.*` 返回 ServFail（慢），其余回 A 记录（快）。
+    /// 返回的 JoinHandle 在测试结束时需 `abort()`。
+    async fn spawn_concurrent_rule_dns_server(
+        good_delay: Duration,
+        bad_delay: Duration,
+    ) -> (SocketAddr, JoinHandle<()>) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                let request = Message::from_vec(&buf[..len]).unwrap();
+                let is_bad = request
+                    .queries()
+                    .first()
+                    .map(|q| q.name().to_utf8().starts_with("bad."))
+                    .unwrap_or(false);
+                let delay = if is_bad { bad_delay } else { good_delay };
+                let socket = Arc::clone(&socket);
+                tokio::spawn(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let mut response =
+                        Message::new(request.id(), MessageType::Response, request.op_code());
+                    response.set_response_code(if is_bad {
+                        ResponseCode::ServFail
+                    } else {
+                        ResponseCode::NoError
+                    });
+                    response.set_recursion_desired(request.recursion_desired());
+                    response.set_recursion_available(true);
+                    for query in request.queries() {
+                        response.add_query(query.clone());
+                        if !is_bad {
+                            response.add_answer(Record::from_rdata(
+                                query.name().clone(),
+                                60,
+                                RData::A(Ipv4Addr::new(192, 0, 2, 77).into()),
+                            ));
+                        }
+                    }
+                    let _ = socket.send_to(&response.to_vec().unwrap(), peer).await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_failures_overlapping_successes_do_not_trip_breaker() {
+        let (addr, server) =
+            spawn_concurrent_rule_dns_server(Duration::from_millis(5), Duration::from_millis(60))
+                .await;
+        let ns = local_name_server(addr);
+
+        // 3 个慢失败请求（60ms）与 30 个快成功请求（5ms）并发在途：失败完成时，
+        // 它们各自的 60ms 在途窗口内已经发生了大量上游成功，不应拼成连续 3 连败。
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..NS_FAIL_THRESHOLD {
+            let ns = Arc::clone(&ns);
+            set.spawn(async move { ns.lookup("bad.example.", RecordType::A).await });
+        }
+        for _ in 0..30 {
+            let ns = Arc::clone(&ns);
+            set.spawn(async move { ns.lookup("good.example.", RecordType::A).await });
+        }
+        while let Some(joined) = set.join_next().await {
+            drop(joined.unwrap());
+        }
+
+        assert_eq!(ns.failure_count(), NS_FAIL_THRESHOLD as u64);
+        assert_eq!(ns.success_count(), 30);
+        assert!(
+            !ns.is_failing(),
+            "isolated failures overlapping proven upstream successes must not open breaker"
+        );
+
+        // 未进入冷却：后续真实查询仍会发往上游并正常应答。
+        let follow_up = ns.lookup("good.example.", RecordType::A).await;
+        assert!(follow_up.is_ok());
+        assert_eq!(ns.query_count(), NS_FAIL_THRESHOLD as u64 + 31);
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_failures_without_successes_trip_breaker() {
+        let (addr, server) =
+            spawn_concurrent_rule_dns_server(Duration::from_millis(30), Duration::from_millis(30))
+                .await;
+        let ns = local_name_server(addr);
+
+        // 3 个并发失败期间没有任何成功完成（上游真正无响应），仍应立即触发熔断。
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..NS_FAIL_THRESHOLD {
+            let ns = Arc::clone(&ns);
+            set.spawn(async move { ns.lookup("bad.example.", RecordType::A).await });
+        }
+        while let Some(joined) = set.join_next().await {
+            drop(joined.unwrap());
+        }
+
+        assert_eq!(ns.failure_count(), NS_FAIL_THRESHOLD as u64);
+        assert_eq!(ns.success_count(), 0);
+        assert!(
+            ns.is_failing(),
+            "concurrent failures without successes must trip breaker"
+        );
+
+        let skipped = ns.lookup("bad.example.", RecordType::A).await;
+        assert!(skipped.is_err(), "cooldown lookup should fail fast");
+        assert_eq!(ns.query_count(), NS_FAIL_THRESHOLD as u64);
+
+        server.abort();
     }
 
     #[tokio::test]
