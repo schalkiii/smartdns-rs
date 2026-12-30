@@ -43,7 +43,7 @@ pub use name_server_group::NameServerGroup;
 ///   Setting this to a value of 1 day, in seconds
 pub const MAX_TTL: u32 = 86400_u32;
 
-/// 单个 NameServer 的并发查询限制器。
+/// 单个 NameServer 的并发查询限制器（非 UDP 传输与组播 mDNS）。
 ///
 /// hickory-proto 的 DnsMultiplexer 在活跃请求超过 CHANNEL_BUFFER_SIZE(32) 时
 /// 返回 ProtoErrorKind::Busy("resource too busy")。
@@ -55,6 +55,23 @@ pub const MAX_TTL: u32 = 86400_u32;
 /// 注意：真正的僵尸请求根因已在 NameServerGroup::lookup 中通过 detached task
 /// 消除——查询自然完成后释放 DnsMultiplexer 槽位，不再依赖 cancel+retry。
 const PER_NAMESERVER_CONCURRENCY: usize = 12;
+
+/// 单播 UDP 上游单服务器并发上限：UDP 走 `UdpClientStream`（每查询独立临时 socket），
+/// 不经过 `DnsMultiplexer` 的 32 槽限制，但每个 `NameServer` 对应的 `DnsExchange` 入口
+/// mpsc 容量为 32 且 `BufDnsRequestStreamHandle::send` 用 `try_send`（满则立即返回 Busy
+/// 并触发 hickory 标记 Failed 重连）。因此取 24（低于 32 留出余量），既避免自造 Busy，
+/// 又解除 12 许可导致的未命中吞吐上限。非 UDP 与组播仍用 12。
+const PER_NAMESERVER_UDP_CONCURRENCY: usize = 24;
+
+fn per_nameserver_concurrency(url: &crate::dns_url::DnsUrl) -> usize {
+    let is_unicast_udp = matches!(url.proto(), crate::dns_url::ProtocolConfig::Udp)
+        && !url.ip().is_some_and(|ip| ip.is_multicast());
+    if is_unicast_udp {
+        PER_NAMESERVER_UDP_CONCURRENCY
+    } else {
+        PER_NAMESERVER_CONCURRENCY
+    }
+}
 
 /// 单次上游查询的应用层超时（含 TCP/TLS/QUIC 连接建立阶段）。
 ///
@@ -677,6 +694,7 @@ mod name_server {
             let so_mark = config.so_mark;
             let device = config.interface;
 
+            let max_concurrency = per_nameserver_concurrency(url);
             let connection = ConnectionProvider::new(
                 config.server,
                 Arc::new(options.deref().clone()),
@@ -689,7 +707,7 @@ mod name_server {
             Ok(Self {
                 options: options.into(),
                 connection,
-                semaphore: Arc::new(Semaphore::new(PER_NAMESERVER_CONCURRENCY)),
+                semaphore: Arc::new(Semaphore::new(max_concurrency)),
                 fail_streak: AtomicU32::new(0),
                 last_failure: Mutex::new(None),
                 info,
@@ -1285,8 +1303,26 @@ where
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
+
+    #[test]
+    fn test_per_nameserver_concurrency_only_raises_unicast_udp() {
+        use std::str::FromStr;
+
+        for (url, expected) in [
+            ("udp://1.1.1.1:53", PER_NAMESERVER_UDP_CONCURRENCY),
+            (
+                "udp://1.1.1.1:53?ip=1.1.1.1",
+                PER_NAMESERVER_UDP_CONCURRENCY,
+            ),
+            ("tcp://1.1.1.1:53", PER_NAMESERVER_CONCURRENCY),
+            ("tls://1.1.1.1:853", PER_NAMESERVER_CONCURRENCY),
+            ("udp://224.0.0.251:5353", PER_NAMESERVER_CONCURRENCY),
+        ] {
+            let u = crate::dns_url::DnsUrl::from_str(url).unwrap();
+            assert_eq!(per_nameserver_concurrency(&u), expected, "url={url}");
+        }
+    }
 
     #[tokio::test]
     async fn test_name_server_group_empty_lookup_no_panic() {

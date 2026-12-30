@@ -418,7 +418,7 @@ UDP socket，且受全局 `SOCKET_CREATE_SEMAPHORE = 2` 限制，每次查询还
 - 全量门禁（无并行负载下执行）：`cargo fmt --check`、
   `cargo clippy --all-targets -- -D warnings` 通过；
   `cargo test --workspace` 单测 470 passed / 0 failed（14 ignored）。
-- 附带查明的测试基础设施根因（第 11 轮已单独修复提交）：`tests/e2e_dns_test.rs`
+- 附带查明的测试基础设施根因（已在专项提交 `8525f4b` 单独修复）：`tests/e2e_dns_test.rs`
   原先 `temp_dir()` 用 `SystemTime` 纳秒命名，实测 Windows 下 3 线程并发碰撞率
   约 2.93%（`88/3000`），撞名后两测试互覆配置并在先结束测试 `Drop` 删目录时
   令另一测试空等 30s 收 ICMP 10054。已改为进程内原子序号唯一目录并隔离各子进程
@@ -472,6 +472,154 @@ UDP socket，且受全局 `SOCKET_CREATE_SEMAPHORE = 2` 限制，每次查询还
   4. `NameServerGroup::lookup` 收齐 `total` 个结果时返回最后一条（可能是
      `Err`）而非已收到的有效结果，且 `rx.recv()` 无整组超时。
   5. 域集订阅刷新成功后直接 `app.reload()` 触发整配置多次重建。
+
+## 第 11 轮：单播 UDP 上游并发许可 12 → 24（2026-12-31）
+
+口径同第 10 轮：`cache-size 0` 真实上游未命中转发路径（`fastest-response`）。
+
+### 11.1 目标
+
+定位第 10 轮后健康多上游未命中吞吐仍卡在约 3k QPS 的根因，在确认不引入
+hickory 复用队列 `Busy` 的前提下提升单播 UDP 转发吞吐并降低客户端延迟。
+
+### 11.2 基线（环境/数据/命令）
+
+- 环境：Windows，i9-13900HX（32 逻辑线程），后台常驻 qBittorrent 2 实例、
+  MoviePilot、AdGuardHome 与生产 smartdns（PID 99904，未触碰）。
+- 改前：单上游并发 12 的 release（备份 `artifacts/perf/smartdns-perns12.exe`），
+  SHA256 `8f5a7b97bb1d12ce9918b4ddc7d4991407b02431572ef2c87c54c3d44a077d37`
+  （与第 10 轮最终版同哈希；其后 `8525f4b` 仅改 e2e 测试与文档）。
+- 改后：仅 `src/dns_client.rs` 把单播 UDP 并发改为 24 的 release，SHA256
+  `f848006eb845ffea96371e8c835f93f96d0e1af2ce91ce8e25ee99281919e1f3`。
+- 服务端配置：`bind 127.0.0.1:15580`、`bind-http 127.0.0.1:18098`、
+  `cache-size 0`、`prefetch-domain no`、`speed-check-mode none`、
+  `response-mode fastest-response`、`log-level error`，每轮独立新进程。
+- 上游 mock：`mock_dns.exe`（每上游 256 worker 线程，`recv_from` 出错
+  `continue`），端口 15721/15722/15723，固定延迟 2/4/8ms 并回有效 A 记录。
+- 负载脚本：`python artifacts/perf/ab_perns24.py`（调 `uload.py`，进程内
+  `timeBeginPeriod(1)`，结束 drain 在途包，单包超时 3s）；序列
+  `[before, after, after, before] × 3`（ABBA×3，每边 n=6），计时 4s。
+- CPU 与上游计数来源：`GetProcessTimes`（kernel+user）算 `CPU ms/ok`；
+  `/api/nameservers` 的 `query_total` / `failure_total` 差值算上游完成与失败数。
+
+### 11.3 压测台修正与无效场景披露
+
+1. 外部预热隔离：早期脚本把 CPU/计数器基线快照放在自带 1s warmup 的
+   `run_once` 之前，快照区间混入预热流量。本轮改为先单独跑一次 1.5s 预热
+   并丢弃结果，`sleep(0.3)` 后再取基线快照，正式 `run_once` 传 `warmup=0`。
+2. 不用 mock 每 500ms 才刷新一次的 `mock_stats.txt` 差值算包放大率（500ms
+   刷新滞后带来短窗口计数错位），改用 smartdns 原子计数器差值。
+3. B1（单上游 2ms mock）未采信：改前（12）与改后（24）在预热期都因约
+   0.03% 随机丢包在 3s 超时边界同时到期，3–8 个超时连续执行
+   `fail_streak.fetch_add` 而中间未插入 `record_success`，误触发 3 连败
+   熔断进入 30s 冷却；4s 测量窗口大量测到 `no connections available`
+   快速失败而非转发稳态。该熔断连击缺陷列为下一轮修复候选。
+
+### 11.4 测量体检 7 问
+
+1. 压测端是否先饱和：否。压测端直压同一 mock 实测达 13.3k QPS（第 10 轮），
+   高于本轮改后约 6k QPS。
+2. 两边是否调优：两边用同一 release profile、同一脚本与配置，唯一差异是
+   单播 UDP 信号量许可数 12 对 24。
+3. 是否超物理上限：未超；改后分摊到 3 个上游每个约 1.8k–2.0k QPS，仍低于
+   单 mock 直压上限，且远低于 48k 次/s 的本机并发 UDP bind 能力。
+4. 报错统计：客户端 `err_rcode`、超时 `timeouts`、`fail_pct`、上游
+   `failure_total` 差值（含 Busy/超时/IO 等所有失败，`record_failure_time`
+   覆盖 Busy 分支）全部单独统计。
+5. 可复现性：ABBA×3 交替消除时段漂移，B2、B3 改前改后 QPS 区间均不重叠。
+6. 端到端占比：计时覆盖客户端到 smartdns 再到上游的完整往返链路。
+7. 工作是否真实发生：每次测量用新随机域名前缀绕过缓存；`query_total` 差值
+   显示每客户端成功对应约 2.39–2.57 次上游完成查询（3 上游竞速、落选任务
+   自然完成且部分在计时窗口后才计入完成统计），证实上游真实执行查询。
+
+### 11.5 瓶颈与占比
+
+- 单上游信号量 `PER_NAMESERVER_CONCURRENCY = 12` 同时限制了单播 UDP。UDP
+  走 hickory `UdpClientStream`（每查询独立临时 socket，不经 `DnsMultiplexer`
+  的 32 槽），瓶颈不在 `DnsMultiplexer` 而在 12 许可本身。
+- `avg_time_ms` 在获取 permit 之前起算，包含排队时间。单上游有效服务时间
+  约 3.8ms 时，由 Little's law 得 `12 / 3.79ms ≈ 3,164 QPS`，与改前 B2
+  2985 QPS、B3 2501 QPS 平台吻合；64 客户端在 12 许可上排队使 `avg_time_ms`
+  表现为约 18.7ms，实际网络服务并未变慢。
+- 裸 `std::net::UdpSocket::bind` 基准（`bind_bench.rs`）：顺序 bind+drop
+  22,807 次/s（43.8µs/次），4 线程并发 48,000 次/s（20.8µs/次）；Windows
+  UDP 排除端口仅约 500 个。排除「bind 本身只能跑 3k」与端口耗尽假设。
+- 为何不取 64：中间候选 64 在 B2 曾测得中位 8251.5 QPS，但三轴审查
+  Interrogate 实证单 `NameServer` 的 `DnsExchange` 入口 mpsc 容量为 32，
+  且 hickory `BufDnsRequestStreamHandle::send` 用 `try_send`——64 并发
+  超出队列容量会自造 `ProtoErrorKind::Busy` 并触发 `NameServerState` 标记
+  Failed 重连。因此否决 64，定稿 24（低于 32 留余量）。
+- 24 的结构安全性：permit 在整个 `send` 与重试循环期间持有，任一时刻进入
+  同一 `NameServer` 入口 mpsc 的并发请求数被信号量硬限制在 24 < 32，不会
+  由本服务把 `try_send` 队列打满。
+
+### 11.6 本轮改动
+
+只改 `src/dns_client.rs`：
+
+- 新增 `PER_NAMESERVER_UDP_CONCURRENCY = 24` 和 `per_nameserver_concurrency`：
+  仅 `ProtocolConfig::Udp` 且目标 IP 非组播时取 24；TCP/TLS 等其它协议及
+  组播 mDNS（走 `MdnsClientStream`/`DnsMultiplexer`）保持 12。
+- `NameServer::new` 用该函数返回值初始化 `semaphore`，其余逻辑不动。
+
+### 11.7 正确性验证
+
+- 新增单测 `test_per_nameserver_concurrency_only_raises_unicast_udp`，覆盖
+  普通 UDP、带 `?ip=` 参数 UDP、TCP、TLS、组播 UDP（224.0.0.251:5353）。
+- 全量门禁（无并行负载下执行）：`cargo fmt --check`、
+  `cargo clippy --all-targets -- -D warnings` 通过；
+  `cargo test --workspace` 单测 471 passed / 0 failed（14 ignored），
+  e2e 3 passed / 0 failed。
+- 审查闭环：64 → 24 回应了 Interrogate 的 `try_send` 32 容量问题；实测 24
+  下 B2/B3 共 12 次运行的上游 `failure_total` 差值占 `query_total` 差值最大
+  分别为 0.0414% 和 0.0646%（均低于对应改前的 0.0648% 和 0.0885%），无 Busy
+  风暴特征。
+
+### 11.8 改前/改后（中位数、范围、P50/P95/P99、资源、错误率）
+
+B2：3 健康上游（2/4/8ms），16 clients × inflight 4，每边 6 次 ABBA：
+
+| 指标 | 改前 12 中位数（范围） | 改后 24 中位数（范围） |
+| :--- | :--- | :--- |
+| QPS | 2985.25（2373.5–3473.0） | 5986.6（5410.2–6337.5） |
+| P50 ms | 21.292（17.53–27.695） | 10.1365（9.436–11.268） |
+| P95 ms | 26.608（20.358–33.991） | 12.377（11.513–14.354） |
+| P99 ms | 30.406（26.511–40.227） | 16.7625（16.579–20.014） |
+| fail_pct % | 0.0（0.0–0.0144） | 0.0（0.0–0.0） |
+| CPU ms/成功查询 | 0.9897（0.9449–1.1247） | 0.9694（0.885–1.0404） |
+| 上游 failure_total 差值 | 6–17 | 11–28 |
+
+B3：3 健康上游（2/4/8ms），32 clients × inflight 8，每边 6 次 ABBA：
+
+| 指标 | 改前 12 中位数（范围） | 改后 24 中位数（范围） |
+| :--- | :--- | :--- |
+| QPS | 2500.65（2251.8–2738.2） | 5370.2（4858.0–5616.2） |
+| P50 ms | 98.168（91.57–104.125） | 45.882（43.167–52.923） |
+| P95 ms | 141.22（106.679–208.736） | 58.6545（53.183–61.141） |
+| P99 ms | 152.719（118.76–225.038） | 65.043（57.532–89.718） |
+| fail_pct % | 0.0（0.0–0.0666） | 0.0（0.0–0.0） |
+| CPU ms/成功查询 | 1.0124（0.9103–1.2941） | 0.9727（0.8774–1.018） |
+| 上游 failure_total 差值 | 12–25 | 28–37 |
+
+补充计数：B2 改前超时合计 2、`err_rcode` 合计 0，改后两者均为 0；B3 改前
+超时合计 6、`err_rcode` 合计 0，改后两者均为 0。两边 10054 日志计数均为 0。
+
+### 11.9 结论
+
+**保留。** B2 QPS 中位数由 2985.25 提升到 5986.6（+100.6%，约 2.01 倍），
+B3 由 2500.65 提升到 5370.2（+114.8%，约 2.15 倍），两组改前改后区间均不
+重叠；P50 分别下降 52.4% 和 53.3%，CPU ms/成功查询未增加（中位 0.9897→
+0.9694、1.0124→0.9727），失败率与超时次数不劣化且改后 12 次全为 0。
+
+### 11.10 未达成与下一轮
+
+- B1 单上游吞吐因并发超时原子连击误触发 30s 熔断而未能量出有效稳态值。
+  下一轮优先修复 `fail_streak` 熔断器对同一时刻批量超时的误判（最小单变量，
+  保持真实持续不可达上游仍能熔断），修复后补测干净的 B1 基线与改后对比。
+- 其余候选保持不变：上游真实 NXDOMAIN 到客户端变 `rcode=0, ns=1`、
+  `NameServerGroup::lookup` 收齐结果返回最后一条且 `rx.recv()` 无整组超时、
+  hickory `NameServerState` 任意 `Err` 即 Failed 重连缓解、UDP socket 复用、
+  域集订阅刷新触发多次 `app.reload()`。
 
 ## 这组数字说明什么
 
