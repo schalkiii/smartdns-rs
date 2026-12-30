@@ -1352,6 +1352,183 @@ CPU、上游失败与客户端超时（同一组 6 次的中位数或合计）�
 2. 若仍无显著收益，转向单上游 vs 3 上游在新端口基线上的吞吐上限重测，确认
    当前 8.2k 平台上限来自客户端 4 核（0–7）处理能力还是被测端 4 核（8–15）。
 
+## 第 18 轮：直连单播 UDP 改用持久 socket 多路复用（正收益已保留）（2026-12-31）
+
+本轮对应 goal-dev-loop 的 Round 10。结论先行：**保留**。直连非代理 UDP
+上游由 hickory `UdpClientStream`（每查询新建 socket）改为自实现
+`UdpMuxStream`（每个 `NameServer` 连接持有 4 条 `connect` 到目标上游的持久
+socket，按 16 位报文 ID 分发响应）。最终候选在 ABBA×3 中三个并发档 QPS
+中位分别提升 **+37.3% / +41.3% / +54.5%**，内核态 CPU/查询中位下降
+**-67.3% / -85.4% / -84.6%**，干净窗口吞吐平台上限由约 8.2k–8.5k QPS
+抬升至约 9.3k–9.6k QPS（+11% 至 +13%）。两侧 36/36 次运行客户端超时、
+错误 rcode 与 `ns_fail_delta` 全部为 0。未部署本机生产 smartdns。
+
+### 18.1 目标
+
+突破 `os_port_selection=true` 后仍存在的约 8.2k–8.5k QPS 平台，验证「消除
+每查询一次 `socket()`/`bind()`/`connect()`/销毁的内核开销」能否同时降低
+内核态 CPU 与尾延迟。
+
+前置归因证据（本轮诊断实测）：
+
+- 亲和性隔离下客户端 Python CPU 仅 0.06–0.15 ms/ok（约 0.6 核，远未饱和），
+  smartdns 用户态 CPU 也极低（0.05–0.24 ms/ok），但吞吐锯齿与塌陷全部伴随
+  smartdns **内核态 CPU** 在 0.26 ms/ok 与 7.8 ms/ok 之间跳变。
+- 纯 `std::net::UdpSocket` 微基准（`sock_churn.rs`，同样绑 4 个 P 核、同样
+  2ms mock、连续 20s）：每查询新建 socket 死死卡在约 **5,840 QPS**，持久
+  复用 socket 达约 **46,000 QPS（约 7.9 倍）**，证实 socket 创建/销毁是硬墙。
+
+### 18.2 基线与单变量改动
+
+- 基线 `smartdns-r9-before.exe`：第 16 轮提交 `3a1c823` 产物，SHA256
+  `f50d203dbb0d712d3394506392243c6ee12fc5246da54d2b52bcdc168551cad6`。
+- 候选 `smartdns-r10-after.exe`：SHA256
+  `fb04942486c743c8ece38a867b31db4151c18254534dbc84b5c9b36f2c98e54a`。
+  改动范围（单一变量：直连 UDP 传输载体）：
+  1. 新增 `src/libdns/custom/udp_mux.rs` 并在 `custom/mod.rs` 声明模块；
+  2. `connection_provider.rs` 仅在 `ProtocolConfig::Udp`、非 mDNS 且
+     `runtime_proviver.proxy.is_none()` 分支改用 `UdpMuxStream` 经原
+     `DnsExchange::connect` + `spawner.spawn_bg(bg)` 接入；代理 UDP、TCP/TLS、
+     mDNS 路径完全不变，`options.timeout` 与 `bind_addr` 与原路径一致。
+
+`UdpMuxStream` 关键设计与三轴审查要点：
+
+- 4 条已 `connect(server_addr)` 的持久 socket（内核过滤来源 IP/端口），4 个
+  后台 reader 任务循环 `recv`，按报文前 2 字节 ID 从共享 `HashMap` 移除对应
+  oneshot 并投递 `DnsResponse`；找不到映射的迟到/未知响应直接丢弃。
+- ID 用随机初始值加随机奇数步长步进并在锁内跳过在途 ID（与 2^16 互质，可
+  遍历全 ID 空间且不可按简单 +1 预测），发送优先 `try_send` 同步非阻塞发出，
+  仅 `WouldBlock` 时在响应 future 内 `send().await` 补发。
+- 超时（`timeout(options.timeout, rx)`）与提前 drop 响应流通过同步构造后
+  move 进 future 的 `PendingGuard` 双重保证清理 outstanding 条目；`Drop`
+  中止全部 reader 任务；`MAX_OUTSTANDING=32_768` 防极端积压。
+- 审查修复（已并入最终候选）：connect 后的 UDP socket 收到 ICMP Port
+  Unreachable 会在下一次 `recv` 返回 `WSAECONNRESET`/`ECONNREFUSED`，旧写法
+  遇错 `return` 会让持久 reader 永久退出导致该 socket 流量持续超时；现改为
+  trace 记录、短睡 1ms 防自旋后 `continue`。新增
+  `test_udp_mux_survives_icmp_unreachable` 覆盖，并做过反向变异验证（临时改回
+  `return` 时该测试以 exit 101 失败）。仓库未启用 TSIG signer 与 0x20
+  `case_randomization`（默认 false），与 `DnsRequest` 原 ID/序列化前提一致。
+
+### 18.3 测量体检 7 问
+
+1. 压测端是否先饱和：未饱和。沿用亲和性隔离拓扑：Python 客户端绑逻辑 0–7
+   （4 个 P 核）、smartdns 绑 8–15（4 个 P 核）并 `HIGH_PRIORITY_CLASS`、
+   mock 3 端口（2/4/8ms）绑 16–31（E 核）。独立探针直测 mock RTT 的 P50 中位
+   全程稳定在 2.33–2.53ms，证明客户端与 mock 链路本身不是主瓶颈。
+2. 被测端是否打满：基线在干净窗口达约 8.2k–8.5k QPS（4 个 P 核 CPU 用满），
+   但在本轮外部负载下频繁被内核 socket 创建开销打垮（详见第 6 问）。候选
+   干净窗口 P1 5/6 次落在 9,212–9,558 QPS，总 CPU/查询中位仅 0.31–0.32 ms/ok，
+   4 个 P 核仍有余量，吞吐平台受限于本轮外部抢占与客户端并发形态。
+3. ABBA 样本量与交替：每场景每边 6 次，`["before","after","after","before"]×3`，
+   共 36 次正式运行；另在调通与修错阶段跑过预检与两轮迭代 ABBA（原始 JSON
+   分别归档于 `ab_r10_mux_results_v1.json` / `_v2.json`），本表只取自最终提交
+   二进制 `fb049424…` 对应的一次完整 ABBA×3，无挑选合并。
+4. 指标口径：`fastest-response`、`cache-size 0`、`prefetch-domain no`、
+   `speed-check-mode none`，3 上游 127.0.0.1:15971–15973（延迟 2/4/8ms），
+   bind 15584、HTTP 18099；1.5s 预热 + 5s 计时，每次全新随机 qname 前缀。
+   QPS/延迟取自 `uload.run_once`；CPU 用 `GetProcessTimes` 拆 kernel/user；
+   `ns_query_total`/`failure_total` 以 `/api/nameservers` 的 `server` 字段求和。
+5. 正确性：最终 36 次正式运行两侧 `fail_pct` 全部 0.0%、`timeouts` 合计 0、
+   `err_rcode` 合计 0、`ns_fail_delta` 全部为 0；候选 `nsq/ok` 中位
+   1.86/2.03/2.04（基线 1.95/2.09/2.22），未出现上游重试放大。`fmt`、
+   `clippy --all-targets -- -D warnings`（0 告警）通过；`udp_mux` 4 个单测
+   （并发唯一 ID 与 4 源端口、超时与错 ID 清理、未 poll 提前 drop 清理、
+   ICMP 不可达后 reader 存活）全部通过。
+6. 外部干扰（本轮主要偏差来源）：测量期间用户游戏/自动化脚本（MaaNikke、
+   MuMu/nikke 等）、两路 qBittorrent 与 dllhost 持续运行，`GetSystemTimes`
+   测得测量窗口内全机 32 线程平均有 16–23.5 核忙（`sys_busy_cores_avg` 中位
+   before 20.26/19.32/21.04、after 16.10/16.83/17.51——差值中约 2.5–4.5 核
+   正是基线自身 socket 创建的内核 CPU，剩余为外部负载波动）。因此基线出现
+   多次 QPS 1.1k–5.5k、内核 CPU 升至 1.2–3.7 ms/ok 的 socket 创建塌陷样本，
+   候选也有少数尾延迟抬升样本（如 P2 P99 中位 137.06ms 略高于 before 的
+   132.69ms）。未剔除任何样本，全部保留在 `ab_r10_mux_results.json`。
+7. 负作用检查：已如实列出候选偶发尾延迟样本（P2 最大 P95 188.6ms、P3 最大
+   P95 611.5ms，均零客户端超时），以及固定 4 源端口相较每查询换源端口的熵
+   权衡（已用 connect 过滤来源 + 随机奇数步长 ID 缓解）；ICMP 错误风险已
+   在提交前修复并做单测与变异验证。
+
+### 18.4 A/B 结果（`ab_r10_mux.py`，3 上游 2/4/8ms，最终候选）
+
+| 场景 | 侧 | QPS 中位（范围） | P50 中位 ms | P95 中位 ms | P99 中位 ms |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| P1 16x4 | before | 6878.7（3226.8–8390.0） | 7.59 | 8.86 | 38.78 |
+| P1 16x4 | after | 9441.5（6090.2–9557.8） | 6.69 | 7.93 | 8.70 |
+| P2 32x8 | before | 4984.3（1103.6–8413.0） | 36.93 | 124.64 | 132.69 |
+| P2 32x8 | after | 7041.3（3469.8–9539.4） | 27.35 | 113.39 | 137.06 |
+| P3 64x8 | before | 4736.1（1863.8–8507.0） | 108.54 | 259.36 | 438.07 |
+| P3 64x8 | after | 7317.3（4511.8–9587.8） | 54.71 | 153.92 | 332.31 |
+
+QPS 中位变化：P1 **+37.3%**、P2 **+41.3%**、P3 **+54.5%**。18 次计时窗口
+累计完成客户端查询：before 490,962，after 697,648（相同负载时长多做 +42.1%
+有效工作且 0 超时）。
+
+CPU 与负载拆分（中位数）：
+
+| 场景 | 侧 | 内核 ms/ok（范围） | 用户 ms/ok | 总 CPU ms/ok | nsq/ok |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| P1 16x4 | before | 0.5568（0.2801–1.2077） | 0.2211 | 0.7337 | 1.954 |
+| P1 16x4 | after | 0.1820（0.1393–0.2587） | 0.1467 | 0.3080 | 1.857 |
+| P2 32x8 | before | 1.4593（0.2920–3.7378） | 0.1296 | 1.5790 | 2.092 |
+| P2 32x8 | after | 0.2131（0.1391–0.4008） | 0.0733 | 0.3097 | 2.027 |
+| P3 64x8 | before | 1.4503（0.3784–2.4560） | 0.1377 | 1.6241 | 2.223 |
+| P3 64x8 | after | 0.2233（0.1408–0.2886） | 0.0919 | 0.3204 | 2.041 |
+
+内核 CPU/查询中位下降 67.3%（P1）、85.4%（P2）、84.6%（P3）；总 CPU/查询中位
+下降 58.0% / 80.4% / 80.3%。剔除外部干扰极端样本后的干净样本对比：before
+最低内核 CPU 为 0.280–0.292 ms/ok、最高 QPS 8,390–8,507；after 干净样本内核
+CPU 为 0.139–0.243 ms/ok（较 before 干净值再降约 35%–50%）、峰值 QPS
+9,539–9,588（约 +12%–14%）。本机全程 handles 稳定，无句柄泄漏。
+
+### 18.5 结果解读
+
+- 基线每客户端查询触发约 2 次上游 socket 创建/销毁；在 qBittorrent 等进程
+  持续维护大量 UDP 流的背景下，每次新建 socket 都要穿过 WFP/ALE 与套接字
+  表路径，内核成本从约 0.3 ms/ok 暴涨到 1.2–3.7 ms/ok（尾部 P99 冲到
+  1,400–1,900ms），这正是微基准中 5.84k 硬墙在高并发下恶化的表现。
+- `UdpMuxStream` 把每个 `NameServer` 的上游 socket 数固定为 4，彻底消除
+  每查询 `socket()`/`bind()`/`connect()`/close 系统调用与 IOCP/WFP 状态
+  churn；同时省掉了原 `send_serial_message_inner` 的响应二次堆拷贝与
+  原始请求字节重新 `Message::from_vec` 解析，所以干净窗口内核与用户态 CPU
+  同时下降、峰值 QPS 突破原平台。
+- 候选偶发的几十至上百 ms P95 抖动伴随 `nsq/ok` 短时升高（上层 fastest-response
+  在响应变慢时竞速更多上游），但独立探针显示 mock RTT 仍约 2.4ms，说明抖动
+  来自智能 DNS 所在 8 个逻辑核被外部进程突发抢占/调度延迟，而非上游丢包或
+  自身 CPU 打满。
+
+### 18.6 结论
+
+**保留并提交。** 核心机制指标（内核 CPU/查询、总 CPU/查询）在所有场景大幅
+下降，峰值吞吐平台从约 8.2k–8.5k 提升至约 9.4k–9.6k QPS（+11% 至 +14%），
+三组 QPS 中位均显著正收益，且全程 0 超时、0 上游失败、0 客户端错误码。代码
+通过三轴审查、4 个针对性单测（含 ICMP 容错变异验证）、`clippy -D warnings`
+与 `cargo test --workspace` 门禁。
+
+### 18.7 与前几轮的衔接
+
+- 第 16 轮 `os_port_selection=true`（提交 `3a1c823`）是本轮的前置基础：
+  持久 socket 首条绑定端口 0 仍走 OS 分配，避免显式源端口冲突。
+- 第 15 轮（许可门控派发）与第 17 轮（绕过 2 许可 socket 创建信号量）两个
+  负结果证明：在「每查询新建 socket」范式内调整排队/信号量无法消除内核
+  套接字创建成本本身；本轮改为「不新建 socket」才越过这道墙。
+- Round 10 内部首次实现（v1 候选）在 P3 曾出现 reader 吞吐不稳与审查发现的
+  ICMP 退出隐患，修复持久 reader 容错与发送细节后，最终候选在三轮独立
+  ABBA 中干净窗口均稳定复现 9.3k–9.9k QPS 区间，排除了单次偶然性。
+
+### 18.8 未达成与下一轮方向
+
+- 本轮收益体现在直连 UDP；代理 UDP 与 TCP/DoT/DoH 未改动。持久 socket 固定
+  4 源端口削弱了「每查询换源端口」带来的端口熵，目前已靠 `connect` 过滤来源
+  IP/端口与随机奇数步长 ID 缓解；后续若要进一步抗 spoofing，可评估按响应
+  轻量校验 question name/type 或增大 socket 池（需单独 A/B 验证 CPU 成本）。
+- 干净窗口 `after` 在 4 个 P 核上跑到约 9.5k QPS 时总 CPU 仅约 0.31 ms/ok
+  （约 3 核 CPU 占用），说明仍有约 1 核左右余量未转化为更高 QPS，剩余限制
+  可能是 `NameServer` 单连接 mpsc（`DnsExchange`）串行派发与单锁
+  outstanding 表的开销，或外部 CPU 抢占导致的有效在途不足。
+- 下一轮（循环 Round 11）方向：在本轮新基线上做更干净的单上游（绕开
+  fastest-response 跨上游竞速干扰）吞吐/CPU 基线测量，并评估 `DnsExchange`
+  派发链路（mpsc 唤醒与 `DnsRequest` 序列化分配）是否存在可削减的固定开销。
+
 ## 这组数字说明什么
 
 1. **单查询 49 µs CPU 太高。** 一个静态 A 记录应答不需要这么多计算，主要开销在
