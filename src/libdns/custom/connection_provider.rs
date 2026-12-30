@@ -291,7 +291,9 @@ async fn new_connection(
             let provider_handle = runtime_proviver.clone();
             let stream = UdpClientStream::builder(server_addr, provider_handle)
                 .with_timeout(Some(options.timeout))
-                .with_os_port_selection(options.os_port_selection)
+                // 交给 OS 分配 port 0：避免在 1024..=65535 盲选随机端口撞上系统保留端口段
+                // （Windows 10013/10048）后多次重试 bind；响应仍校验源 IP/端口、ID 与 question。
+                .with_os_port_selection(true)
                 .avoid_local_ports(options.avoid_local_udp_ports.clone())
                 .with_bind_addr(bind_addr)
                 .build();

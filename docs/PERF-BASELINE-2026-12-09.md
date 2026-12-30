@@ -1124,6 +1124,141 @@ QPS +20.4%，但两侧范围大幅重叠且 after 有 8 次超时（before 为 0
    并监控每次运行的 `recv`/`sent` 丢包与后台进程负载，避免 ProcessLasso 和
    qBittorrent 抢占造成基线 6 倍漂移。
 
+## 第 16 轮：单播 UDP 源端口改由 OS 分配（os_port_selection=true）（2026-12-31）
+
+本轮对应 goal-dev-loop 的 Round 8。结论先行：保留。在 CPU 亲和性隔离降噪后的
+同负载 ABBA×3（每边 6 次）压测中，3 上游未命中转发吞吐中位数提升
+39.0%–105.8%，P50/P95/P99 全面下降 18%–62%，每客户端成功查询 CPU 降低
+22.7%–28.5%，上游终态失败计数从每次运行数十次降为全部 18 次运行均为 0。
+
+### 16.1 目标
+
+在 3 上游 `fastest-response` 未命中转发链路上，减少每查询新建 UDP socket
+时的源端口 bind 失败与重试开销，验证是否能同时提升吞吐、降低尾延迟并减少
+上游查询失败。
+
+### 16.2 基线、根因源码定位与降噪校准
+
+- 基线二进制：`artifacts/perf/smartdns-r7-before.exe`（代码同 `f5a6d5e`），
+  SHA256 `36d376e5876a508d76395aab07efe53343b0caa899385b50b4ad7cff3de58d99`。
+- 改后二进制：`artifacts/perf/smartdns-r8-after.exe`（本轮最终 release），
+  SHA256 `f50d203dbb0d712d3394506392243c6ee12fc5246da54d2b52bcdc168551cad6`。
+- 单变量改动：`src/libdns/custom/connection_provider.rs` 的 `UdpClientStream`
+  builder 由 `.with_os_port_selection(options.os_port_selection)`（默认 false）
+  改为 `.with_os_port_selection(true)`，即 bind `port 0` 由 OS 分配空闲端口。
+- 源码依据（hickory fork `feff0ca`）：
+  1. `udp_client_stream.rs:194` 每次 `send_message` 都新建
+     `NextRandomUdpSocket`；`os_port_selection=false` 时
+     `udp_stream.rs:306-327` 在 `1024..=65535` 盲选随机端口，撞上 Windows
+     系统保留端口段（`PermissionDenied` 10013）或端口冲突（`AddrInUse` 10048）
+     时最多重试约 11 次，全部失败则返回错误。
+  2. `os_port_selection=true` 时直接以 `bind_address`（port 0）调一次
+     `provider.bind_udp`，OS 只分配当前空闲的临时端口，不会分到已占用的
+     本地监听端口（`avoid_local_ports` 要避开的监听端口因此天然避开）。
+  3. 响应安全校验不变：`send_serial_message_inner` 仍逐包核对源 IP 与端口
+     等于目标上游、`msg_id` 一致、`question` 段匹配，不匹配则丢弃继续等。
+
+### 16.3 压测降噪校准（Round 8 前置关键改进）
+
+第 15 轮基线 6 倍漂移的主要原因是 i9-13900HX（8 P 核 16 线程 + 16 E 核，
+逻辑 0–15 为 P 核，16–31 为 E 核）混合大小核叠加 ProcessLasso 动态调度。
+本轮固定如下拓扑并对两侧对称执行：
+
+- Python `uload.py` 客户端：绑到逻辑 0–7（4 个物理 P 核）。
+- 被测 smartdns：绑到逻辑 8–15（另外 4 个物理 P 核），设
+  `HIGH_PRIORITY_CLASS`；其 CPU 时间由 `GetProcessTimes` 精确读取。
+- mock 上游（3 端口，延迟 2/4/8ms，各 256 线程）：绑到逻辑 16–31（E 核）。
+- 校准结果（同一基线二进制连跑 8 次，脚本 `calib_r8_pin.py`）：
+  16x4 中位 6,137.4 QPS（CV 6.55%），32x8 中位 5,369.3 QPS（CV 4.18%），
+  `cpu_ms_per_ok` 约 0.75ms（对应 smartdns 恰好把独占的 4 个 P 核打满，
+  约 `5.4k QPS × 0.75ms ≈ 4.0 核`），确认瓶颈在被测端 CPU 而非压测端。
+- 本压测机器逻辑核数 32，客户端与服务端总上游查询处理约 15k/s；下方数字
+  均指「客户端 QPS」（收到有效应答的客户端查询速率），未命中缓存。
+
+### 16.4 测量体检 7 问
+
+1. 压测端是否先饱和：客户端独占 4 个物理 P 核；直连 mock 同客户端可达约
+   20k QPS，远高于改后约 8.2k QPS 的平台，压测端未饱和。
+2. 被测端 CPU 是否打满：是。基线 smartdns 在独占 4 个 P 核下 CPU 打满，
+   `cpu_ms_per_ok` 约 0.73–0.78ms；改后 CPU/查询降至约 0.54–0.56ms，
+   相同 4 个 P 核预算下能处理更多查询，因此吞吐上升至约 8.2k QPS 平台。
+3. ABBA 交替与样本量：ABBA 序列 `[before, after, after, before]×3`，每边
+   6 次。P1 的 before 最大值（6,794.8）小于 after 最小值（8,162.4），
+   6 对 6 样本完全不重叠；P2/P3 的 after 各有 1–2 次外部干扰离群点，但中位数
+   与分布方向一致，且其他核心指标（失败、CPU/查询）18/18 样本方向一致。
+4. 指标口径是否一致：两侧均 `cache-size 0`、`prefetch-domain no`、
+   `speed-check-mode none`、`fastest-response`，查询超时 3s，测量窗口 5s，
+   前置预热 1.5s。`query_total` 按 `dns_client.rs:808` 定义仅统计到达终态
+   的上游查询（成功+失败，被组内取消的不计入）；两侧同用 `server` 字段求和，
+   无键塌缩。
+5. 正确性是否先满足：通过。`cargo fmt --check`、
+   `cargo clippy --all-targets -- -D warnings`（0 告警）与 pre-push
+   `cargo test --workspace` 全量测试均通过。客户端错误率与超时均未恶化。
+6. 外部干扰是否受控：大小核跨池迁移与优先级抖动已通过亲和性 + 高优先级消除；
+   仍有少量外部突发进程抢占（P2/P3 after 中个别离群样本），如实保留在范围
+   与原始 JSON（`ab_r8_os_port_results.json`）中，不剔除数据。
+7. 是否有未测回归或安全退化：安全上源端口不再走应用层 RFC 6056 随机挑选，
+   而是使用 Windows OS 临时端口分配，同时保留源地址/ID/question 校验与每
+   查询 3s 超时；上游失败与客户端超时均实测下降。多播/mDNS/TCP/TLS 路径
+   未改动（TCP/TLS 本就用 `DnsMultiplexer`，`os_port_selection` 只作用于
+   UDP builder 分支）。
+
+### 16.5 A/B 详细结果（脚本 `ab_r8_os_port.py`，3 上游延迟 2/4/8ms）
+
+| 场景 | 侧 | QPS 中位（范围） | P50 中位 ms | P95 中位 ms | P99 中位 ms |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| P1 16x4 | before | 5902.1（5561.8–6794.8） | 10.29 | 12.49 | 15.50 |
+| P1 16x4 | after | 8205.8（8162.4–8521.2） | 7.63 | 9.19 | 12.70 |
+| P2 32x8 | before | 5511.8（2791.0–5708.8） | 44.62 | 57.38 | 74.13 |
+| P2 32x8 | after | 8209.5（1881.2–8320.2） | 30.72 | 35.03 | 50.14 |
+| P3 64x8 | before | 3997.1（2088.8–5242.8） | 112.13 | 186.43 | 205.02 |
+| P3 64x8 | after | 8224.8（4848.2–8387.0） | 61.66 | 71.05 | 103.43 |
+
+相对中位数变化：
+
+- P1（16x4）：QPS +39.0%，P50 -25.8%，P95 -26.5%，P99 -18.1%。
+- P2（32x8）：QPS +49.0%，P50 -31.1%，P95 -39.0%，P99 -32.4%。
+- P3（64x8）：QPS +105.8%，P50 -45.0%，P95 -61.9%，P99 -49.5%。
+
+CPU、上游失败与客户端超时（同一组 6 次的中位数或合计）：
+
+| 场景 | 指标 | before | after | 变化 |
+| :--- | :--- | :--- | :--- | :--- |
+| P1 16x4 | cpu_ms_per_ok 中位 | 0.7296 | 0.5640 | -22.7% |
+| P2 32x8 | cpu_ms_per_ok 中位 | 0.7343 | 0.5442 | -25.9% |
+| P3 64x8 | cpu_ms_per_ok 中位 | 0.7788 | 0.5569 | -28.5% |
+| P1/P2/P3 | ns_fail_delta 中位 | 24 / 39.5 / 53.5 | 0 / 0 / 0 | 全部降为 0 |
+| P1/P2/P3 | ns_fail_delta 范围 | 19–28 / 37–45 / 41–67 | 0–0 | 无失败运行 |
+| 全场景 | 客户端超时合计（18 次） | 11 | 0 | 降为 0 |
+| 全场景 | 客户端 fail_pct 中位 | 0.0% | 0.0% | 持平（0%） |
+| 全场景 | nsq/ok（终态上游查询/客户端 ok） | 2.50 / 2.46 / 2.70 | 1.94 / 1.94 / 1.95 | 下降 |
+
+### 16.6 结果解读
+
+- 改前每次运行有 19–67 次上游终态失败，且 `nsq/ok` 在 2.46–2.70 间波动；
+  改后 18 次运行的上游失败全部为 0，说明随机盲选源端口撞系统保留段/冲突
+  确实是上游失败与重试 CPU 的重要来源。
+- 改后 QPS 在三种并发档位下都收敛到约 8.2k QPS 的平台，CPU/客户端查询同步
+  下降约四分之一，符合「固定 4 个 P 核 CPU 预算下，单查询开销降低带来吞吐
+  同比例上升」的预期。
+
+### 16.7 结论
+
+**保留。** `os_port_selection` 固定为 `true` 是一行最小改动（附注释说明
+安全校验依据），实测带来 +39%–+106% 的吞吐提升、18%–62% 的尾延迟降低和
+23%–29% 的每查询 CPU 降幅，上游失败归零。不部署本机生产 smartdns。
+
+### 16.8 未达成与下一轮方向
+
+- 约 8.2k QPS 的新平台仍需拆解剩余 CPU 开销（如 hickory
+  `send_serial_message_inner` 每条响应把原始请求字节重新
+  `Message::from_vec` 解析一次、响应两次分配拷贝、非 connect 的
+  `send_to`/`recv_from` 系统调用、全局 `SOCKET_CREATE_SEMAPHORE` 2 许可）。
+  注意第 7 轮在旧随机端口高失败背景下绕信号量无收益，不代表在当前
+  OS 分配端口的新基线上绕信号量仍无收益，可在新基线上重测该单变量。
+- 后续压测统一沿用本轮的大小核亲和性隔离拓扑（客户端 0–7、smartdns
+  8–15、mock 16–31），避免回到混合核心随机漂移状态。
+
 ## 这组数字说明什么
 
 1. **单查询 49 µs CPU 太高。** 一个静态 A 记录应答不需要这么多计算，主要开销在
