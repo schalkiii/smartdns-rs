@@ -134,6 +134,19 @@ fn is_negative_answer(err: &ProtoError) -> bool {
     }
 }
 
+/// 提取上游否定结论的 rcode（兼容 `ResponseCode` 直接变体与 hickory 真实上游
+/// NXDOMAIN/NODATA 使用的 `Proto(NoRecordsFound)` 形态），用于组结果回退优先级。
+fn group_negative_response_code(err: &LookupError) -> Option<ResponseCode> {
+    match err {
+        LookupError::ResponseCode(code) => Some(*code),
+        LookupError::Proto(p) => match p.kind() {
+            ProtoErrorKind::NoRecordsFound(no_records) => Some(no_records.response_code),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// 检测 ProtoError 是否可重试（连接断开、资源耗尽等临时性错误）。
 ///
 /// 通过匹配 `ProtoErrorKind` 判断，避免对错误字符串/OS 码做脆弱嗅探。
@@ -600,15 +613,55 @@ mod name_server_group {
             }
             drop(tx);
 
+            // 结果归并：首个带记录的正常 Ok 立即返回；未出现有效记录时按
+            // last_neg（NODATA）/ last_ok（无记录 Ok）> first_nx（NXDOMAIN）
+            // > last_error（Timeout/ServFail/Refused 等）回退，避免晚到的瞬时错误
+            // 覆盖先到上游给出的否定结论，把 NXDOMAIN/NODATA 误变成 SERVFAIL。
             let mut received = 0;
+            let mut last_ok: Option<DnsResponse> = None;
+            let mut last_neg: Option<LookupError> = None;
+            let mut first_nx: Option<LookupError> = None;
+            let mut last_error: Option<LookupError> = None;
+
             while let Some(res) = rx.recv().await {
                 received += 1;
-                if matches!(res.as_ref(), Ok(lookup) if !lookup.records().is_empty()) {
-                    return res;
+                match res {
+                    Ok(lookup) if !lookup.records().is_empty() => return Ok(lookup),
+                    Ok(lookup) => {
+                        if last_ok.is_none() {
+                            last_ok = Some(lookup);
+                        }
+                    }
+                    Err(err) => match group_negative_response_code(&err) {
+                        Some(ResponseCode::NoError) => {
+                            if last_neg.is_none() {
+                                last_neg = Some(err);
+                            }
+                        }
+                        Some(ResponseCode::NXDomain) => {
+                            if first_nx.is_none() {
+                                first_nx = Some(err);
+                            }
+                        }
+                        _ => last_error = Some(err),
+                    },
                 }
                 if received == total {
-                    return res;
+                    break;
                 }
+            }
+
+            if let Some(neg) = last_neg {
+                return Err(neg);
+            }
+            if let Some(ok) = last_ok {
+                return Ok(ok);
+            }
+            if let Some(nx) = first_nx {
+                return Err(nx);
+            }
+            if let Some(err) = last_error {
+                return Err(err);
             }
 
             Err(crate::libdns::proto::ProtoErrorKind::NoConnections.into())
@@ -1543,6 +1596,111 @@ mod tests {
         assert_eq!(ns.query_count(), NS_FAIL_THRESHOLD as u64 + 31);
 
         server.abort();
+    }
+
+    /// 固定 rcode（无 answer 记录）按指定延迟独立回复的 UDP mock；结束需 `abort()`。
+    async fn spawn_fixed_rcode_dns_server(
+        response_code: ResponseCode,
+        delay: Duration,
+    ) -> (SocketAddr, JoinHandle<()>) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                let request = Message::from_vec(&buf[..len]).unwrap();
+                let socket = Arc::clone(&socket);
+                tokio::spawn(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let mut response =
+                        Message::new(request.id(), MessageType::Response, request.op_code());
+                    response.set_response_code(response_code);
+                    response.set_recursion_desired(request.recursion_desired());
+                    response.set_recursion_available(true);
+                    for query in request.queries() {
+                        response.add_query(query.clone());
+                    }
+                    let _ = socket.send_to(&response.to_vec().unwrap(), peer).await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    fn group_with_servers(servers: Vec<Arc<NameServer>>) -> NameServerGroup {
+        NameServerGroup {
+            resolver_opts: Arc::new(ResolverOpts::default()),
+            servers,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_group_lookup_nxdomain_not_overwritten_by_late_servfail() {
+        let (nx_addr, nx_srv) =
+            spawn_fixed_rcode_dns_server(ResponseCode::NXDomain, Duration::from_millis(10)).await;
+        let (sf_addr, sf_srv) =
+            spawn_fixed_rcode_dns_server(ResponseCode::ServFail, Duration::from_millis(150)).await;
+        let group =
+            group_with_servers(vec![local_name_server(nx_addr), local_name_server(sf_addr)]);
+
+        let res = group.lookup("missing.example.", RecordType::TXT).await;
+        let err = res.expect_err("NXDOMAIN lookup should return Err");
+        assert_eq!(
+            group_negative_response_code(&err),
+            Some(ResponseCode::NXDomain),
+            "late ServFail must not overwrite upstream NXDOMAIN"
+        );
+
+        nx_srv.abort();
+        sf_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_group_lookup_nodata_not_overwritten_by_late_refused() {
+        let (nd_addr, nd_srv) =
+            spawn_fixed_rcode_dns_server(ResponseCode::NoError, Duration::from_millis(10)).await;
+        let (rf_addr, rf_srv) =
+            spawn_fixed_rcode_dns_server(ResponseCode::Refused, Duration::from_millis(150)).await;
+        let group =
+            group_with_servers(vec![local_name_server(nd_addr), local_name_server(rf_addr)]);
+
+        let res = group.lookup("nodata-txt.example.", RecordType::TXT).await;
+        let err = res.expect_err("NODATA without records is surfaced as NoRecordsFound");
+        assert_eq!(
+            group_negative_response_code(&err),
+            Some(ResponseCode::NoError),
+            "late Refused error must not overwrite upstream NODATA"
+        );
+
+        nd_srv.abort();
+        rf_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_group_lookup_all_transient_errors_still_returns_error() {
+        let (sf1_addr, sf1_srv) =
+            spawn_fixed_rcode_dns_server(ResponseCode::ServFail, Duration::from_millis(10)).await;
+        let (sf2_addr, sf2_srv) =
+            spawn_fixed_rcode_dns_server(ResponseCode::ServFail, Duration::from_millis(150)).await;
+        let group = group_with_servers(vec![
+            local_name_server(sf1_addr),
+            local_name_server(sf2_addr),
+        ]);
+
+        let res = group.lookup("servfail.example.", RecordType::TXT).await;
+        let err = res.expect_err("all upstreams failing must return an error");
+        assert_eq!(
+            group_negative_response_code(&err),
+            Some(ResponseCode::ServFail)
+        );
+
+        sf1_srv.abort();
+        sf2_srv.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

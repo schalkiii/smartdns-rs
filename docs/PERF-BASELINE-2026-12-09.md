@@ -770,6 +770,112 @@ inflight 4，每边 n=2，免预热 4s 窗口）：改前改后客户端成功�
   3. hickory `NameServerState` 遇任意 `Err` 置 Failed 并持锁跨 await 重建连接。
   4. 域集订阅刷新成功后多次 `app.reload()` 重建配置。
 
+## 第 13 轮：NameServerGroup::lookup 保护否定结论不被晚到错误覆盖（2026-12-31）
+
+本轮为「先正确再快」正确性修复：不宣称吞吐或延迟提速，只消除非 IP 查询的
+错误结论覆盖，并验证健康快路径无回归。
+
+### 13.1 目标
+
+修复 `NameServerGroup::lookup` 在收齐 `total` 个上游结果时直接 `return res`
+（最后到达的一条）的问题：当上游 A 先返回明确 NXDOMAIN/NODATA、上游 B 晚到
+返回 ServFail/Refused/Timeout 时，原代码把 A 的否定结论丢弃并返回 B 的错误。
+
+### 13.2 基线与真实调用路径核查
+
+- 改前：提交 `6a77b3f` 代码中的 `NameServerGroup::lookup`（单播 UDP 并发 24，
+  含第 12 轮熔断修复）。只在本模块跑单测验证逻辑前后差异，不涉及时段负载。
+- 改后：仅 `src/dns_client.rs` 中 `NameServerGroup::lookup` 结果归并部分改动，
+  新增 `group_negative_response_code` 谓词与 3 个测试。
+- 调用方确认（非死代码）：
+  - `src/dns_mw_ns.rs` 的 `NameServerMiddleware` 对非 IP 记录类型（`!record_type.
+    is_ip_addr()`，如 TXT、MX、SOA、NS、CNAME、SRV）走 `name_server.lookup(...)`
+    （`NameServer` trait 对象/组实现为 `NameServerGroup::lookup`）。IP 类 A/AAAA
+    查询走 `dns_mw_ns::lookup_ip` 各策略分支（第 10 轮已修 fastest-response），
+    不经过本函数。
+  - `BootstrapResolver::lookup` 调用 `GenericResolver::lookup(self.resolver)`，
+    其 `NameServerGroup` 实例同样进入本函数。
+- 超时有界性核查（本轮不加整组计时器的依据）：单上游 `NameServer::lookup` 的
+  每次 `ns.send` 均被 `NS_QUERY_TIMEOUT(3s)` 包裹，信号量 acquire 受
+  `deadline`（进入时 `now + NS_LOOKUP_DEADLINE(8s)`）约束，重试最多 2 次且需
+  满足 `Instant::now() < deadline`。因此单上游任务最坏约 8s + 3s = 11s 内必然
+  完成并释放 sender，`rx.recv()` 会因 `received == total` 或 channel 关闭退出，
+  正常无 panic 场景不会无限挂住。为避免混入「新增整组超时」第二变量，本轮不动
+  计时逻辑。
+
+### 13.3 测量体检与证据方法
+
+1. 负载与复现：两个真实本地 UDP mock（分别固定回 NXDOMAIN/NoError/ServFail/
+   Refused，10ms 与 150ms 延迟，每报文独立 spawn 回复避免队头阻塞），真实
+   `NameServer` 与 `NameServerGroup` 并发查询，延迟差 140ms 使先后顺序确定。
+2. 红绿对照：先把 3 个新测试加在**未改生产代码**的工作区跑 `cargo test`：
+   `test_group_lookup_nxdomain_not_overwritten_by_late_servfail` 实测得到
+   `left: Some(ServFail), right: Some(NXDomain)`（失败）；`..._nodata_...`
+   实测得到 `left: Some(Refused), right: Some(NoError)`（失败）；全瞬时错误
+   对照用例通过。改后再跑全部转绿，排除了「测试本身不区分新旧逻辑」的假阳性。
+3. 无吞吐提速宣称：本轮只改结果归并分支，首个非空 `Ok` 立即 `return` 的
+   快路径代码未动，故不报告 QPS/延迟提速，仅记录修复前后返回结论与测试耗时。
+
+### 13.4 瓶颈与占比
+
+`NameServerGroup::lookup` 的 `while let Some(res) = rx.recv().await` 只对非空
+`Ok` 提前返回；否则一直收到 `received == total` 后直接 `return res`。由于
+各上游延迟不同，最后到达的 `res` 恰是慢/坏上游的概率随并发数和上游抖动上升。
+对非 IP 查询，上游明确否定结论（NXDOMAIN/NODATA）被 ServFail/Refused 覆盖后，
+客户端拿到 SERVFAIL 而非权威否定答案，触发客户端重试与重复递归查询。
+
+### 13.5 本轮改动
+
+只改 `src/dns_client.rs`：
+
+- 新增文件级私有函数 `group_negative_response_code(&LookupError)`：同时识别
+  `LookupError::ResponseCode` 与 `LookupError::Proto` 内
+  `ProtoErrorKind::NoRecordsFound(no_records).response_code`。
+- 收集循环内：`Ok` 带非空记录立即返回；`Ok` 空答存首个 `last_ok`；`Err` 按
+  `NoError`（NODATA）存首个 `last_neg`、`NXDomain` 存首个 `first_nx`，其余存
+  `last_error`。循环结束后回退顺序：`last_neg` → `last_ok` → `first_nx` →
+  `last_error` → `Err(NoConnections)`。
+- NODATA 优先于 NXDOMAIN 与第 10 轮 `last_neg.or(first_nx)` 口径一致，避免
+  上游意见不一致时给出更强的「域名不存在」结论。
+
+### 13.6 正确性验证
+
+- 新增 3 个测试均通过，连续单独跑 20 轮（共 60 次）全部通过，每轮约 0.16s：
+  - `test_group_lookup_nxdomain_not_overwritten_by_late_servfail`（红→绿）。
+  - `test_group_lookup_nodata_not_overwritten_by_late_refused`（红→绿）。
+  - `test_group_lookup_all_transient_errors_still_returns_error`（全瞬时错误
+    组仍返回 ServFail 错误，不被误转为否定结论）。
+- 既有 `test_group_returns_first_non_empty_answer` 与
+  `test_name_server_group_empty_lookup_no_panic` 原样通过。
+- 全量门禁（无并行负载）：`cargo fmt --check`、
+  `cargo clippy --all-targets -- -D warnings` 通过；
+  `cargo test --workspace` 单测 476 passed / 0 failed（14 ignored），
+  e2e 3 passed / 0 failed。
+
+### 13.7 改前/改后
+
+| 场景（真实 UDP mock） | 改前 `group.lookup` 返回 | 改后返回 | 期望行为是否达成 |
+| :--- | :--- | :--- | :--- |
+| 10ms NXDOMAIN + 150ms ServFail | Err rcode=ServFail | Err rcode=NXDomain | 改后达成 |
+| 10ms NODATA(NoError) + 150ms Refused | Err rcode=Refused | Err rcode=NoError(NODATA) | 改后达成 |
+| 10ms ServFail + 150ms ServFail | Err rcode=ServFail | Err rcode=ServFail | 两边一致 |
+| 首条非空 Ok 快路径 | 首条非空应答立即返回 | 同左（代码未改） | 一致 |
+
+### 13.8 结论
+
+**保留。** 按 `performance-100x`「先正确再快」保留正确性修复：消除了
+`NameServerGroup::lookup` 将晚到瞬时/服务端错误覆盖先到 NXDOMAIN/NODATA 的
+确定缺陷，改动限定在单文件的结果归并段，健康快路径逻辑零改动，无吞吐回退。
+
+### 13.9 未达成与下一轮
+
+- 上游真实 NXDOMAIN 经 `app.rs` 到客户端变 `rcode=0`（NODATA 语义）的问题本轮
+  已用源码完全定位（见下一轮候选 1），需独立一轮修改并做 wire 级 A/B。
+- `NameServerGroup::lookup` 整组兜底超时：单上游最坏约 11s 有界，本轮刻意不加；
+  若后续要更快收敛可独立评估 12s 组超时（与 `dns_mw_ns` 对齐）。
+- 其余候选：hickory `NameServerState` 任意 `Err` 置 Failed 重连缓解、UDP 上游
+  socket 复用、域集订阅刷新后多次 `app.reload()`。
+
 ## 这组数字说明什么
 
 1. **单查询 49 µs CPU 太高。** 一个静态 A 记录应答不需要这么多计算，主要开销在
