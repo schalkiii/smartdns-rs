@@ -10,7 +10,7 @@
 | :--- | :--- |
 | 机器 | 13th Gen Intel Core i9-13900HX，24 核 32 线程 |
 | 系统 | Windows，release 二进制 `main @ 38e6c11` |
-| 构建 | `CARGO_TARGET_DIR=Z:\rust_target`，`opt-level=3`、`lto=true`、`codegen-units=1` |
+| 构建 | `CARGO_TARGET_DIR=Z:\rust_target`（现在按项目隔离，仓库里的 `target` 是指向 `Z:\rust_target\samrtdns-rs` 的目录联接），`opt-level=3`、`lto=true`、`codegen-units=1` |
 | 负载工具 | `contrib/perf/udp_load.rs`，每客户端一条在途查询，UDP 回环 |
 | 参数 | 64 客户端，预热 1 秒，计时 8 秒 |
 | 服务配置 | `cache-size 0` + `address /perf.test/1.2.3.4`（static）或 12000 条 hosts |
@@ -197,7 +197,6 @@ CPU 只有 36.72 秒，判断为无效样本。剩余有效样本：
 `src/dns_mw_cache.rs` 的 ignored 测试 `bench_cache_hit_breakdown`，命令：
 
 ```powershell
-$env:CARGO_TARGET_DIR='Z:\rust_target'
 cargo test --release --bin smartdns bench_cache_hit_breakdown -- --ignored --nocapture
 ```
 
@@ -326,15 +325,14 @@ inflight 64、10 秒、3 轮的中位 QPS 是 251,384 / 206,028 / 224,930，默�
 ## 复现
 
 ```powershell
-# 构建
-$env:CARGO_TARGET_DIR='Z:\rust_target'
+# 构建（仓库里的 target 是目录联接，指到 Z:\rust_target\samrtdns-rs）
 cargo build --release
 
 # 编译压测器（不写 C/D 盘 target）
 rustc -O contrib\perf\udp_load.rs -o Z:\rust_target\bench\udp_load.exe
 
 # 服务端起在 15360，然后压测
-Z:\rust_target\release\smartdns.exe run -c Z:\rust_target\bench\static.conf -d Z:\rust_target\bench
+Z:\rust_target\samrtdns-rs\release\smartdns.exe run -c Z:\rust_target\bench\static.conf -d Z:\rust_target\bench
 Z:\rust_target\bench\udp_load.exe --server 127.0.0.1:15360 --clients 64 --inflight 16 --seconds 8 --warmup 1
 ```
 

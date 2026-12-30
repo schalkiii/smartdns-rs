@@ -14,7 +14,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Exe = 'Z:\rust_target\release\smartdns.exe',
+    [string]$Exe = 'Z:\rust_target\samrtdns-rs\release\smartdns.exe',
     [string]$Config = 'Z:\rust_target\bench\static.conf',
     [string]$LoadExe = 'Z:\rust_target\bench\udp_load_inflight.exe',
     [string]$Domain = 'perf.test',
