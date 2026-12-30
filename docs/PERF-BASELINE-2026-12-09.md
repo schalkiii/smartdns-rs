@@ -418,10 +418,11 @@ UDP socket，且受全局 `SOCKET_CREATE_SEMAPHORE = 2` 限制，每次查询还
 - 全量门禁（无并行负载下执行）：`cargo fmt --check`、
   `cargo clippy --all-targets -- -D warnings` 通过；
   `cargo test --workspace` 单测 470 passed / 0 failed（14 ignored）。
-- 已知独立问题（非本轮引入，列入下一轮专项）：集成测试 `tests/e2e_dns_test.rs`
-  在偶发情况下 `wait_until_ready` 30s 无应答失败，单独重跑即通过；其超时分支
-  丢弃子进程 stderr 且错误文案把 30s 误写为 `within 10s`，掩盖了现场。下一轮
-  专门定位根因，不通过删测试或降阈值掩盖。
+- 附带查明的测试基础设施根因（第 11 轮已单独修复提交）：`tests/e2e_dns_test.rs`
+  原先 `temp_dir()` 用 `SystemTime` 纳秒命名，实测 Windows 下 3 线程并发碰撞率
+  约 2.93%（`88/3000`），撞名后两测试互覆配置并在先结束测试 `Drop` 删目录时
+  令另一测试空等 30s 收 ICMP 10054。已改为进程内原子序号唯一目录并隔离各子进程
+  `log-file`，修正超时文案与日志回收；修复后 30 轮全并行连跑 0 失败。
 
 ### 改前/改后（中位数、范围、P50/P95/P99、资源、错误率）
 

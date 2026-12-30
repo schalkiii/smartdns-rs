@@ -191,8 +191,10 @@ impl ServerProcess {
              cache-size 4096\n\
              response-mode fastest-response\n\
              log-level error\n\
+             log-file {}\n\
              {extra_conf}\n",
-            fake.addr.port()
+            fake.addr.port(),
+            dir.join("smartdns.log").display()
         );
         fs::write(dir.join("smartdns.conf"), conf)?;
 
@@ -213,27 +215,42 @@ impl ServerProcess {
     fn wait_until_ready(&mut self, port: u16) -> io::Result<()> {
         let deadline = Instant::now() + SERVER_START_TIMEOUT;
         let mut attempt = 0u16;
+        let mut last_err: Option<io::Error> = None;
         while Instant::now() < deadline {
             attempt = attempt.wrapping_add(1);
             let probe = format!("probe-{attempt}.example.");
-            if query(port, &probe, Duration::from_millis(200)).is_ok() {
-                return Ok(());
+            match query(port, &probe, Duration::from_millis(200)) {
+                Ok(_) => return Ok(()),
+                Err(e) => last_err = Some(e),
             }
             if let Some(status) = self.child.try_wait()? {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = self.child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
+                let stderr = self.read_stderr();
                 return Err(io::Error::other(format!(
-                    "smartdns exited during startup with {status}: {stderr}"
+                    "smartdns exited during startup with {status} (port={port}): {stderr}"
                 )));
             }
             thread::sleep(Duration::from_millis(100));
         }
+        // 子进程仍在运行时必须先 kill/wait 让 stderr 管道 EOF，否则 read_to_string 会阻塞。
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let stderr = self.read_stderr();
+        let file_log = fs::read_to_string(self.dir.join("smartdns.log")).unwrap_or_default();
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "smartdns did not answer within 10s",
+            format!(
+                "smartdns did not answer within {}s (port={port}, probes={attempt}, last_err={last_err:?}): stderr={stderr} log={file_log}",
+                SERVER_START_TIMEOUT.as_secs()
+            ),
         ))
+    }
+
+    fn read_stderr(&mut self) -> String {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = self.child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        stderr
     }
 }
 
@@ -246,11 +263,13 @@ impl Drop for ServerProcess {
 }
 
 fn temp_dir() -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    std::env::temp_dir().join(format!("smartdns-e2e-{}-{nanos}", std::process::id()))
+    // 同一进程内并发测试线程调用 SystemTime::now() 在 Windows 上会撞同一次时钟刻度
+    // （实测 3 线程并发碰撞率约 2.9%），共用同一临时目录后会互相覆盖配置并在先结束
+    // 测试 Drop 时删掉仍在运行的另一测试目录，导致其端口无人监听直到超时。
+    // 用进程内单调原子序号保证目录名唯一。
+    static NEXT_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("smartdns-e2e-{}-{seq}", std::process::id()))
 }
 
 fn free_udp_port() -> io::Result<u16> {
@@ -295,7 +314,10 @@ fn wait_for_http(port: u16) -> io::Result<()> {
     }
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
-        "smartdns HTTP API did not answer within 10s",
+        format!(
+            "smartdns HTTP API did not answer within {}s",
+            SERVER_START_TIMEOUT.as_secs()
+        ),
     ))
 }
 
@@ -312,16 +334,29 @@ fn make_query(name: &str) -> Message {
 
 fn query(port: u16, name: &str, timeout: Duration) -> io::Result<Message> {
     let socket = UdpSocket::bind("127.0.0.1:0")?;
-    socket.set_read_timeout(Some(timeout))?;
+    socket.connect(("127.0.0.1", port))?;
     let query = make_query(name);
-    socket.send_to(
-        &query.to_vec().map_err(io::Error::other)?,
-        ("127.0.0.1", port),
-    )?;
+    let expected_id = query.id();
+    let deadline = Instant::now() + timeout;
+    socket.send(&query.to_vec().map_err(io::Error::other)?)?;
 
     let mut buf = [0u8; 4096];
-    let (len, _) = socket.recv_from(&mut buf)?;
-    Message::from_vec(&buf[..len]).map_err(io::Error::other)
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("query {name} timed out after {timeout:?}"),
+            ));
+        }
+        socket.set_read_timeout(Some(remaining))?;
+        let len = socket.recv(&mut buf)?;
+        if let Ok(message) = Message::from_vec(&buf[..len])
+            && message.id() == expected_id
+        {
+            return Ok(message);
+        }
+    }
 }
 
 fn first_a(message: &Message) -> Option<Ipv4Addr> {
