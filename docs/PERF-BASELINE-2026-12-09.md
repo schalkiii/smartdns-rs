@@ -983,6 +983,147 @@ inflight 4，每边 n=2，免预热 4s 窗口）：改前改后客户端成功�
      上游各查 1 次），查明窗口后完成/去重/冷却跳过占比，确认无隐藏漏发。
   3. 域集订阅刷新成功后多次 `app.reload()` 整配置重建问题。
 
+## 第 15 轮：fastest-response 空闲许可门控派发（实测无收益，已回退）（2026-12-31）
+
+本轮对应 goal-dev-loop 的 Round 7。结论先行：候选改动在两轮 ABBA×3（每边 6 次）
+压测中未表现出稳定吞吐收益，且在一个 32x8 场景下 QPS 中位数下降 29.1%、
+P95 上升 80.9%。按「无实测收益必须回退」纪律，Rust 源码改动已全部
+`git checkout` 还原，本机生产 smartdns（9053/8083）未做任何部署。
+
+### 15.1 目标
+
+检验能否通过减少向「并发许可已满的慢上游」无条件派发排队任务，降低慢上游
+permit 队列积压与调度开销，从而提高多上游 `fastest-response` 模式下的未命中
+转发吞吐、降低尾延迟。
+
+### 15.2 前置排查（已排除的假设与实测数据）
+
+在实现候选前，先对 UDP 转发链路做了黑盒分阶段定量排查：
+
+- hickory 版本：fork `mokeyish/hickory-dns` rev `0.26.0-smartdns.5`（checkout
+  `feff0ca`）。单播 UDP 在 `connection_provider.rs` 走 `UdpClientStream` +
+  `DnsExchange::connect`（非 `DnsMultiplexer`），每次上游查询在 timeout
+  future 内新建临时 `UdpSocket`（默认 `1024..=65535` 随机端口，避开本地端口，
+  `10013`/`10048` 最多重试约 10 次），查询结束即 drop。
+- 健康上游 `Status::Failed` 重连风暴假设不成立：健康 mock 压测下 hickory
+  debug 日志 `reconnecting` 仅初始 3 次、`failed_ns` 为 0。
+- 绕过 `bind_udp` 全局 `SOCKET_CREATE_SEMAPHORE`（2 permits）的直连 UDP
+  单变量 A/B 无显著收益（64x8 反而变差），代码当时已回退。
+- tokio worker 数（默认 32 逻辑核）：改为 16/8/4 均不提升吞吐，4 worker
+  更差。`num-workers` 是合法配置项，但减少 worker 方向错误。
+- 压测客户端与原始 socket 非瓶颈：客户端直连 mock 可达 18,600–20,700 QPS
+  （Python 客户端 CPU 约 0.32–0.47 核）；Rust 原生 std UDP 微基准每查询新建
+  随机端口 socket 约 26,000/s、port 0 约 34,500/s、持久 socket 约 63,000/s。
+- 单上游与多上游吞吐反差：0ms 延迟 mock 下，1 个上游 16x4 达 13,560 QPS
+  （P50 3.5ms）；同样 0ms mock 下 3 个上游 `fastest-response` 16x4 中位数
+  降至 2,182 QPS，且换 `first-ping` 策略同样慢（2,333 QPS），说明共性瓶颈
+  在向多个上游并发派发后需要处理的总上游查询量，而非某个选择策略本身。
+- 分上游 `avg_time_ms`（含 permit 排队，因 `start` 在 acquire 前计时）：
+  在 2/4/8ms mock 上 3s 负载窗口内，`/api/nameservers` 实测三个上游
+  `query_total` 增量分别约为 19,690 / 16,903 / 9,401（总上游查询约 15.3k/s，
+  与单上游 13.5k/s 的上游处理预算接近），而 `avg_time_ms` 分别为
+  10.9ms / 883.9ms / 1,491.1ms，证明中、慢上游存在严重 permit 排队。
+
+### 15.3 候选改动（单变量）
+
+- `src/dns_client.rs`：新增 `has_available_permit()`（不排队地检查
+  `semaphore.available_permits() > 0`）。
+- `src/dns_mw_ns.rs`：在 `lookup_ip_fastest_response_with_timeout` 中把目标
+  集合从全量 `server` 改为：优先选 `!is_failing() && has_available_permit()`
+  的上游；若 `ready` 为空（全部占满）则回退全量派发排队。落选在途任务仍自然
+  完成，不取消（遵守 Round 10 设计约束），`total = targets.len()` 保持
+  `received == total` 计数一致。
+- 二进制 SHA256：基线 `artifacts/perf/smartdns-r7-before.exe`（代码同
+  `8afa429`/`13d885f`，仅 CI 配置不同）为
+  `36d376e5876a508d76395aab07efe53343b0caa899385b50b4ad7cff3de58d99`；
+  候选 `artifacts/perf/smartdns-r7-after.exe` 为
+  `053a34d2aedfd001374541d02555ea0257d30c7740d381181f88e45018343757`。
+
+### 15.4 测量体检 7 问
+
+1. 压测端是否先饱和：未饱和。直连 mock 可达约 20k QPS，客户端 CPU 小于 0.5
+   核；正式测量统一开 `timeBeginPeriod(1)`，mock 进程内部也调用了
+   `timeBeginPeriod(1)`。
+2. 被测端是否打满：未出现单核打满。按 `cpu_ms_per_ok` 1–4ms 与 QPS 估算，
+   压测时 smartdns 进程约占 6–15 个核的 CPU（机器共 32 逻辑核），但空载时
+   机器已有约 26%–36% 背景 CPU（qBittorrent 双实例、ProcessLasso、dllhost
+   等），ProcessLasso 动态调整核心调度使进程吞吐呈双峰漂移。
+3. ABBA 样本量与交替是否足够：每边 6 次（`[before, after, after, before]×3`），
+   顺序交替足够，但基线自身在单组内从 6,605 QPS 跌到 1,055 QPS（6 倍漂移），
+   中位数被组内漂移主导，不能作为可信收益依据。
+4. 指标口径是否一致：两侧均为 `cache-size 0`、`prefetch-domain no`、
+   `speed-check-mode none`、`fastest-response`，超时均为 3s，窗口 4s（第 2
+   轮为 5s）。脚本自检发现自建解析把 `x.get("ip")` 当唯一 key，3 个上游
+   `ip` 均为 `127.0.0.1` 导致塌缩为 1 个键；改用 `server` 字段及
+   `mock_stats.txt` 复核后确认三上游均在正常收发。
+5. 正确性是否先满足：是。候选单测最初在全量 `cargo test --workspace` 门禁下
+   偶发超时，根因是进程级全局 socket 资源忙标记一旦触发会维持 60s，期间所有
+   测试线程的每次 socket 创建经全局互斥锁间隔 200ms，并发排队可超过
+   `NS_QUERY_TIMEOUT`（3s）。把新测试改为直接持有许可句柄 + 纯目标选择断言
+   （不依赖建 socket 时序）后，pre-push 全量测试全绿。
+6. 外部干扰是否隔离：无法完全隔离。尝试 ETW 采样（samply 缺 xperf，wpr 报
+   `0xc5585011` 权限/策略拒绝）不可用，只能黑盒测量；第 2 轮对两侧被测进程
+   对称设置 `HIGH_PRIORITY_CLASS`，噪声仍大。
+7. 是否测量了负作用：是。候选不仅无一致收益，还在 S3 场景出现明显吞吐与尾
+   延迟回退，因此必须回退而不是包装成正收益。
+
+### 15.5 A/B 结果 1（2/4/8ms，默认优先级，`ab_r7_gating.py`）
+
+| 场景 | 侧 | QPS 中位（范围） | P50 中位 ms | P95 中位 ms | P99 中位 ms |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| B2 16x4 | before | 2832.2（1055.0–6605.0） | 9.62 | 33.20 | 82.69 |
+| B2 16x4 | after | 5118.1（2401.8–6403.2） | 9.98 | 16.58 | 41.85 |
+| B3 32x8 | before | 2004.1（1869.2–4865.5） | 137.59 | 177.69 | 186.41 |
+| B3 32x8 | after | 2384.7（904.8–4015.2） | 92.50 | 224.04 | 334.14 |
+| B4 64x8 | before | 2871.4（2667.8–4557.0） | 172.24 | 329.75 | 377.76 |
+| B4 64x8 | after | 2855.5（2726.2–4825.5） | 189.68 | 320.48 | 335.91 |
+
+B4 基本持平（-0.55%），B3 after 最小值跌到 904.8 QPS、P95/P99 反而升高；
+B2 的 before 范围 1055–6605 严重漂移，不能采信其表观提升。
+
+### 15.6 A/B 结果 2（`HIGH_PRIORITY_CLASS` 对称提优先级，`ab_r7_gate_v2.py`）
+
+S1/S2 上游延迟 2/4/20ms，S3 上游延迟 2/4/8ms（独立 mock 端口）：
+
+| 场景 | 侧 | QPS 中位（范围） | P50 中位 ms | P95 中位 ms | P99 中位 ms |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| S1 16x4 | before | 2784.6（1459.2–5252.8） | 10.68 | 36.11 | 190.72 |
+| S1 16x4 | after | 2358.4（1306.2–3821.6） | 10.33 | 97.38 | 175.33 |
+| S2 32x8 | before | 3109.2（1182.4–5158.0） | 45.73 | 316.20 | 610.60 |
+| S2 32x8 | after | 3742.0（2005.4–5558.6） | 46.12 | 243.72 | 355.44 |
+| S3 32x8 | before | 2876.9（1612.8–5188.2） | 54.19 | 210.96 | 294.01 |
+| S3 32x8 | after | 2040.7（1403.0–3302.4） | 74.15 | 381.74 | 566.79 |
+
+S1 after 中位 QPS -15.3%、P95 中位从 36.11ms 升至 97.38ms；S2 after 中位
+QPS +20.4%，但两侧范围大幅重叠且 after 有 8 次超时（before 为 0）；S3 after
+中位 QPS -29.1%、P50 +36.8%、P95 +80.9%。
+
+### 15.7 结论与回退
+
+**不保留（负结果）。** 两轮 A/B 均无跨场景一致的吞吐或延迟收益，且 S3 出现
+明显回退，说明按 `has_available_permit()` 瞬时快照做静态门控会引发「瞬时
+空闲上游被集中投递 → 下批又切到另一上游」的羊群振荡，而进程总上游查询预算
+（约 13–15k 上游查询/秒）并未被消除。已执行
+`git checkout -- src/dns_client.rs src/dns_mw_ns.rs` 完整回退，工作区干净。
+本轮期间的 CI 清理（关闭日常 push `Test` 的 macOS job 与 `Nightly macOS`
+定时触发，保留 `build.yml` 发版构建和 `workflow_dispatch` 手动触发）已单独以
+提交 `13d885f` 入库推送，与本负结果无关。
+
+### 15.8 未达成与下一轮方向
+
+真正的结构性瓶颈更可能是 hickory `UdpClientStream` 每次上游查询都新建随机
+端口 UDP socket（且 TCP/TLS/mDNS 均已使用 `DnsMultiplexer` 持久复用，唯独
+单播 UDP 未多路复用），使 3 上游扇出把客户端 QPS 放大成 3 倍的上游 socket
+创建与 `DnsExchange` 开销，导致 3 上游 QPS 反而远低于 1 上游（15k 上游查询/s
+预算被摊薄）。下一轮（循环 Round 8）候选方向：
+
+1. 先定量拆分「每查询建 socket」与 `DnsExchange`/解析开销各自占多少上游查询
+   预算，再评估 UDP 持久 socket 复用或小池化方案（需处理 NAT 映射、源端口
+   匹配、错误隔离与熔断重连语义）。
+2. 压测环境降噪：将 smartdns 与 mock 用 CPU 亲和性隔离到互不重叠的核心组，
+   并监控每次运行的 `recv`/`sent` 丢包与后台进程负载，避免 ProcessLasso 和
+   qBittorrent 抢占造成基线 6 倍漂移。
+
 ## 这组数字说明什么
 
 1. **单查询 49 µs CPU 太高。** 一个静态 A 记录应答不需要这么多计算，主要开销在
