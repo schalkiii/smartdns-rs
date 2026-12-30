@@ -308,6 +308,170 @@ inflight 64、10 秒、3 轮的中位 QPS 是 251,384 / 206,028 / 224,930，默�
 每查询约 45–50 µs 的 CPU 开销，其中约 27 µs 是 Windows 回环 UDP 收发本身的
 系统调用成本。
 
+## 第 10 轮：fastest-response 不取消落选查询与否定结论保护（2026-12-31）
+
+注意口径差异：本节压的是 `cache-size 0` 的真实上游未命中转发路径
+（`response-mode fastest-response`），不是前几节 23 万 QPS 的缓存/静态命中路径。
+
+### 目标
+
+修复 `fastest-response` 两个正确性/韧性缺陷：
+
+1. `FuturesUnordered` 在最快应答返回时直接 `return`，drop 落选上游在途
+   future，制造被取消的请求并干扰上游复用器状态。
+2. 两个上游同时报瞬时错误（如本机 ICMP 10054）即判整组失败，会把仍在正常
+   查询的健康上游拖垮，客户端拿到 SERVFAIL。
+
+### 基线（环境/数据/命令）
+
+- 环境：Windows，i9-13900HX（32 逻辑线程）。后台常驻 qBittorrent 2 实例
+  （含约 4 万种子）、MoviePilot、AdGuardHome 和生产 smartdns，负载有抖动。
+- 改前：HEAD `017f3b9` release，SHA256
+  `b9b7790369cd8693484ab8e1e98010eea809ff89165b81ba1bf65c896a681663`。
+- 改后（审查修复后最终版）：`src/dns_mw_ns.rs` 单文件改动 release，
+  SHA256
+  `8f5a7b97bb1d12ce9918b4ddc7d4991407b02431572ef2c87c54c3d44a077d37`。
+  （下表 A/B 实测跑在审查修复轮 `d8148725…` 二进制上；最终二进制在其上仅新增
+  “本地 IP 过滤清空返回 NODATA 而非 NXDOMAIN”一处改动，A/B 两场景均未启用任何
+  IP 过滤规则，路径等价。）
+- 服务端配置：`cache-size 0`、`prefetch-domain no`、`speed-check-mode none`、
+  `response-mode fastest-response`、`log-level error`，每轮独立新进程，
+  预热到能正常应答才开测。
+- 负载工具（临时资产在 `artifacts/perf/`，不进仓库）：自写 64 线程 Rust mock
+  `mock_dns.exe`（每 500ms 记录按端口收发计数），Python `uload.py` 压测
+  （进程内设 `timeBeginPeriod(1)`，测量结束后 drain 在途包再算失败率）。
+- 场景 A（健康竞速）：3 个 mock 上游延迟 2/4/8ms（端口 15581/15582/15583），
+  smartdns 端口 15580，客户端 16 × inflight 4，预热 1s、计时 4s，
+  ABBA×3（每边 6 次），查询名每次唯一。
+- 场景 B（部分上游端口关闭）：上游为两个关闭 UDP 端口（触发 ICMP 10054）
+  加一个 20ms 健康 mock，每次在全新进程上立即突发 32 个查询，ABBA×3。
+
+### 压测台排障（先保证测量本身可信）
+
+改代码前测试台一度出现大面积 `in cooldown, skipping`，排查出三个测试台伪影：
+
+1. mock 的 `recv_from` 遇到 ICMP `10054` 直接退出线程。smartdns 的上游 UDP
+   每次查询新建临时 socket，关闭后晚到回包触发 mock 收 ICMP 10054，mock
+   worker 逐个死光后端口关闭，smartdns 才收到真实 10054 并熔断 30s。修复为
+   `recv_from` 出错 `continue`，压测后 mock 全部存活、上游 10054 归零。
+2. Windows `timeBeginPeriod(1)` 按进程生效：mock 设了 1ms，Python 压测进程
+   仍是 15.6ms 粒度，导致压测端 P50 假高到 18ms。给 `uload.py` 加
+   `timeBeginPeriod(1)` 后，压测端直压 mock 达 13314.5 QPS、P50 4.72ms。
+3. 旧 `loss_pct` 把窗口结束时仍在途的包算成丢包；改为 drain 在途包后统计
+   `fail_pct = (err_rcode + timeouts) / sent`。
+
+### 测量体检 7 问
+
+1. 压测端是否先饱和：否。直压同一 mock 可达 13.3k QPS，远高于被测 2k 量级。
+2. 两边是否调优：两边跑同一套 release 配置，未对任一方单独调参。
+3. 是否超物理上限：未超；上限由每查询新建上游 socket 和本机回环成本决定。
+4. 报错统计：客户端 `err_rcode`、超时、`fail_pct`、smartdns 日志 10054 计数
+   与 mock 按端口收包计数全部单独记录。
+5. 可复现性：ABBA 交替消除时段漂移；场景 B 在两轮独立完整测试中复现一致。
+6. 端到端占比：计时覆盖 smartdns 转发全链路（客户端→smartdns→上游→回包）。
+7. 工作是否真实发生：每次查询使用新随机域名绕过缓存；mock 按端口收包计数
+   `up_recv_total` 证实上游确实收到并回答了查询（每客户端成功约 3.2–6.5 个
+   上游包，与 3 上游并发竞速一致）。
+
+### 瓶颈与占比
+
+在部分上游快速失败（ICMP 10054）时，`NameServer` 每收一个错误都标记连接
+Failed，下一个请求持锁重建 `DnsExchange`；原实现在收集阶段把瞬时错误当成
+整组结论，导致健康上游尚未应答就整组失败或大面积返回 SERVFAIL。CPU 侧真正的
+大头在上游未命中路径本身：hickory `UdpClientStream` 每查询新建随机非零端口
+UDP socket，且受全局 `SOCKET_CREATE_SEMAPHORE = 2` 限制，每次查询还二次解析
+请求报文（本轮未改动底层 socket 生命周期，留作下一轮候选）。
+
+### 本轮改动
+
+只改 `src/dns_mw_ns.rs`：
+
+- 每个上游 `ns.lookup` 放进独立 `tokio::spawn` detached task，结果经 `mpsc`
+  回传；最快正常应答返回后，落选任务自然完成并释放 permit/统计终态，不再被
+  drop 取消。
+- 整组兜底超时 12s（大于单上游最坏约 11s 耗时）。
+- 瞬时错误（Timeout/Busy/IO/NoConnections）不提前终止整组，只记录 `last_error`。
+- 审查修复（F1）：`LookupError::is_nx_domain()` 只匹配 `ResponseCode` 变体，
+  而真实上游 NXDOMAIN 是 `Proto(NoRecordsFound{response_code: NXDomain})`。
+  改为 `negative_response_code` 同时解析两种形态；只有累计 2 个独立上游
+  NXDOMAIN 才提前终止（返回首个 NXDOMAIN 或已有的有效响应）。
+- 否定结论（NODATA / NXDOMAIN 的 `NoRecordsFound`）单独存 `last_neg`，不被
+  后续 ServFail/Timeout/IO 错误覆盖。最终回退优先级：`last_ok` > `last_neg` >
+  `last_error` > `NoConnections`（组超时且全部为空时返回 `Timeout`）。
+- 复审修复：`per_nameserver_lookup_ip` 在本地 `ignore_ip`/黑白名单过滤清空答案
+  时原构造 `nx_domain=true`，会产生伪 NXDOMAIN，使两个被污染上游凑满 `nx_count`
+  提前丢弃第三个干净上游。改为 `nx_domain=false`（NODATA），不触发 NXDOMAIN
+  提前终止，但仍作为否定结论受 `last_neg` 保护。
+
+### 正确性验证
+
+- 新增/更新单测 8 项（`dns_mw_ns::tests` 共 18 passed / 1 ignored）：覆盖
+  真实 `NoRecordsFound` 形态的 NXDOMAIN/NODATA 谓词、空组返回 `NoConnections`、
+  两个真实 UDP NXDOMAIN + 挂起上游在 1.5s 内提前终止（不等 3s 单上游超时）、
+  NODATA 不被 80ms 后到的 ServFail 或组超时 Timeout 覆盖、全空组超时返回
+  `Proto(Timeout)`、全错误回退 `last_error`、本地 `ignore_ip` 过滤清空两个上游
+  不丢弃第三个干净上游有效应答。
+- 复审三轴复核：Spec 3/3 verified；Standards 测试覆盖与样板 2 项已补测并清理；
+  Interrogate 复现的本地过滤伪 NXDOMAIN 已按上述修复并配回归测试。
+- 既有测试 `test_fastest_response_loser_upstream_completes_naturally` 验证
+  落选慢上游的 `query_count` / `success_count` 均自然完成，不被取消。
+- 全量门禁（无并行负载下执行）：`cargo fmt --check`、
+  `cargo clippy --all-targets -- -D warnings` 通过；
+  `cargo test --workspace` 单测 470 passed / 0 failed（14 ignored）。
+- 已知独立问题（非本轮引入，列入下一轮专项）：集成测试 `tests/e2e_dns_test.rs`
+  在偶发情况下 `wait_until_ready` 30s 无应答失败，单独重跑即通过；其超时分支
+  丢弃子进程 stderr 且错误文案把 30s 误写为 `within 10s`，掩盖了现场。下一轮
+  专门定位根因，不通过删测试或降阈值掩盖。
+
+### 改前/改后（中位数、范围、P50/P95/P99、资源、错误率）
+
+场景 B（2 个关闭上游 + 1 个 20ms 健康上游，新进程 32 查询突发，每边 6 次）：
+
+| 指标 | 改前（两轮 ABBA） | 改后（两轮 ABBA） |
+| :--- | :--- | :--- |
+| 客户端成功（rcode=0）中位数 | 23.4%（首轮 7.5/32）；6.25%（最终版轮 2/32） | 100%（两轮 12/12 次全部 32/32） |
+| 客户端成功率范围 | 首轮 0–53.1%；最终版轮 0–75% | 100%–100% |
+| 返回 SERVFAIL 比例中位数 | 首轮 76.6%；最终版轮 93.75% | 0% |
+| smartdns 日志 10054 告警 | 首轮中位 27 条；最终版轮 9–33 条/次 | 0 条 |
+
+场景 A（3 个健康上游 2/4/8ms，每边 6 次 ABBA）：
+
+| 指标 | 改前中位数（范围） | 改后中位数（范围） |
+| :--- | :--- | :--- |
+| QPS（首轮） | 2245.65（1717.2–3965.0） | 2347.0（2069.5–2606.2） |
+| QPS（最终版轮） | 1487.9（1122.2–3070.8） | 2119.15（1718.0–2952.5） |
+| P50 ms（最终版轮） | 39.47（17.77–48.80） | 28.38（19.42–36.79） |
+| P95 ms（最终版轮） | 69.06（39.74–105.13） | 40.91（27.92–55.47） |
+| P99 ms（最终版轮） | 89.65（49.74–159.06） | 54.29（29.86–91.40） |
+| fail_pct 中位数（两轮） | 0.0% | 0.0%（最大 0.0096%） |
+| CPU ms/成功查询（首轮） | 2.586（1.074–3.614） | 3.152（2.408–3.521） |
+| CPU ms/成功查询（最终版轮） | 3.592（1.666–3.999） | 2.944（1.653–3.727） |
+
+健康场景两轮 A 的 QPS、延迟和 CPU 范围都大幅重叠（最终版轮整体处于更重的后台
+负载时段），因此**不宣称健康场景有吞吐或延迟提速**；可以确认的是健康场景无
+一致性的回退。
+
+### 结论
+
+**保留。** 依据 `performance-100x`「先正确再快」：场景 B 在部分上游 ICMP 10054
+下把客户端成功查询率从极低且不稳定的 0–75% 提升到稳定 100%（两轮共 12/12 次
+32/32），消除了上游 10054 冒泡导致的整组 SERVFAIL；健康场景无显著差异，代码
+改动限定在 `src/dns_mw_ns.rs` 单文件。
+
+### 未达成与下一轮
+
+- 健康未命中转发吞吐未提升（仍在 1.5k–3k QPS 区间波动）。下一轮候选按优先级：
+  1. UDP 上游每查询新建随机非零端口 socket + 全局 2-permit socket 创建信号量
+     的瓶颈验证（单变量实验 `os_port_selection` 或复用/池化上游 UDP socket）。
+  2. 上游 NXDOMAIN 到客户端变成 `rcode=0, ns=1`（NODATA）而非 `rcode=3` 的
+     既有缺陷（`app.rs` header 覆盖 + `LookupError::is_nx_domain` 不认
+     `Proto(NoRecordsFound)`），本轮刻意未混入。
+  3. hickory `NameServerState` 遇任意 `Err` 置 Failed 并在 client 锁内跨 await
+     重建连接的问题缓解。
+  4. `NameServerGroup::lookup` 收齐 `total` 个结果时返回最后一条（可能是
+     `Err`）而非已收到的有效结果，且 `rx.recv()` 无整组超时。
+  5. 域集订阅刷新成功后直接 `app.reload()` 触发整配置多次重建。
+
 ## 这组数字说明什么
 
 1. **单查询 49 µs CPU 太高。** 一个静态 A 记录应答不需要这么多计算，主要开销在
