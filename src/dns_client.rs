@@ -56,18 +56,30 @@ pub const MAX_TTL: u32 = 86400_u32;
 /// 消除——查询自然完成后释放 DnsMultiplexer 槽位，不再依赖 cancel+retry。
 const PER_NAMESERVER_CONCURRENCY: usize = 12;
 
-/// 单播 UDP 上游单服务器并发上限：UDP 走 `UdpClientStream`（每查询独立临时 socket），
-/// 不经过 `DnsMultiplexer` 的 32 槽限制，但每个 `NameServer` 对应的 `DnsExchange` 入口
-/// mpsc 容量为 32 且 `BufDnsRequestStreamHandle::send` 用 `try_send`（满则立即返回 Busy
-/// 并触发 hickory 标记 Failed 重连）。因此取 24（低于 32 留出余量），既避免自造 Busy，
-/// 又解除 12 许可导致的未命中吞吐上限。非 UDP 与组播仍用 12。
+/// 代理单播 UDP 上游单服务器并发上限：代理 UDP 仍走 `UdpClientStream`（每查询独立临时
+/// socket），且所有路径共享的 `DnsExchange` 入口 mpsc 容量为 32、用 `try_send`（满则立即
+/// 返回 Busy 并触发 hickory 标记 Failed 重连），因此保守取 24（低于 32 留出余量）。非 UDP
+/// 与组播仍用 12。
 const PER_NAMESERVER_UDP_CONCURRENCY: usize = 24;
 
-fn per_nameserver_concurrency(url: &crate::dns_url::DnsUrl) -> usize {
+/// 直连单播 UDP（持久 `UdpMuxStream`）单服务器在途并发上限。
+///
+/// 该许可在整个上游 RTT 内持有。持久 socket 下 `send_message` 同步非阻塞即发即返、不等待
+/// 响应，`DnsExchange` 的 mpsc(32) 仅作调用方到后台任务之间微秒级的瞬时缓冲，不再是按在途
+/// 数占用的槽位；原 24 许可反而把单上游在途 RTT 并发卡死（约 24 / 2.65ms ≈ 9k QPS）。
+/// 放宽到 96 释放上游在途并行度，若瞬时 mpsc 积压溢出会表现为 `failure_total`（Busy）增加，
+/// 已在 A/B 中纳入负作用指标监控。
+const PER_NAMESERVER_UDP_MUX_CONCURRENCY: usize = 96;
+
+fn per_nameserver_concurrency(url: &crate::dns_url::DnsUrl, has_proxy: bool) -> usize {
     let is_unicast_udp = matches!(url.proto(), crate::dns_url::ProtocolConfig::Udp)
         && !url.ip().is_some_and(|ip| ip.is_multicast());
     if is_unicast_udp {
-        PER_NAMESERVER_UDP_CONCURRENCY
+        if has_proxy {
+            PER_NAMESERVER_UDP_CONCURRENCY
+        } else {
+            PER_NAMESERVER_UDP_MUX_CONCURRENCY
+        }
     } else {
         PER_NAMESERVER_CONCURRENCY
     }
@@ -747,7 +759,7 @@ mod name_server {
             let so_mark = config.so_mark;
             let device = config.interface;
 
-            let max_concurrency = per_nameserver_concurrency(url);
+            let max_concurrency = per_nameserver_concurrency(url, proxy.is_some());
             let connection = ConnectionProvider::new(
                 config.server,
                 Arc::new(options.deref().clone()),
@@ -1369,21 +1381,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_per_nameserver_concurrency_only_raises_unicast_udp() {
+    fn test_per_nameserver_concurrency_only_raises_direct_unicast_udp() {
         use std::str::FromStr;
 
-        for (url, expected) in [
-            ("udp://1.1.1.1:53", PER_NAMESERVER_UDP_CONCURRENCY),
-            (
-                "udp://1.1.1.1:53?ip=1.1.1.1",
+        // 无代理直连 UDP 走持久 UdpMuxStream，使用更高的在途许可上限。
+        for url in ["udp://1.1.1.1:53", "udp://1.1.1.1:53?ip=1.1.1.1"] {
+            let u = crate::dns_url::DnsUrl::from_str(url).unwrap();
+            assert_eq!(
+                per_nameserver_concurrency(&u, false),
+                PER_NAMESERVER_UDP_MUX_CONCURRENCY,
+                "url={url}"
+            );
+        }
+
+        // 有代理的 UDP 仍走 UdpClientStream，保持保守的 24 许可避免 mpsc Busy。
+        for url in ["udp://1.1.1.1:53", "udp://1.1.1.1:53?ip=1.1.1.1"] {
+            let u = crate::dns_url::DnsUrl::from_str(url).unwrap();
+            assert_eq!(
+                per_nameserver_concurrency(&u, true),
                 PER_NAMESERVER_UDP_CONCURRENCY,
-            ),
-            ("tcp://1.1.1.1:53", PER_NAMESERVER_CONCURRENCY),
-            ("tls://1.1.1.1:853", PER_NAMESERVER_CONCURRENCY),
-            ("udp://224.0.0.251:5353", PER_NAMESERVER_CONCURRENCY),
+                "url={url}"
+            );
+        }
+
+        // TCP/TLS/组播 UDP 无论是否代理都保持 12。
+        for url in [
+            "tcp://1.1.1.1:53",
+            "tls://1.1.1.1:853",
+            "udp://224.0.0.251:5353",
         ] {
             let u = crate::dns_url::DnsUrl::from_str(url).unwrap();
-            assert_eq!(per_nameserver_concurrency(&u), expected, "url={url}");
+            for has_proxy in [false, true] {
+                assert_eq!(
+                    per_nameserver_concurrency(&u, has_proxy),
+                    PER_NAMESERVER_CONCURRENCY,
+                    "url={url} has_proxy={has_proxy}"
+                );
+            }
         }
     }
 
