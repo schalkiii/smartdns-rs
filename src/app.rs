@@ -20,7 +20,7 @@ use crate::{
     dns_conf::RuntimeConfig,
     dns_mw::{DnsMiddlewareBuilder, DnsMiddlewareHandler},
     dns_mw_audit::{QUERY_LOG_MAX, QueryLogEntry},
-    dns_mw_cache::DnsCache,
+    dns_mw_cache::{DnsCache, persist_entries_to},
     log,
     server::{DnsHandle, IncomingDnsRequest, ServerHandle, refused_response},
     third_ext::FutureJoinAllExt as _,
@@ -325,9 +325,47 @@ impl App {
     async fn init(&self) {
         self.update_middleware_handler().await;
         self.update_listeners().await;
+        self.spawn_cache_checkpoint();
         crate::banner();
         log::info!("awaiting connections...");
         log::info!("server starting up");
+    }
+
+    /// 进程生命周期内唯一的缓存检查点任务。通过 app.cache() 动态取当前缓存，
+    /// reload 重建 middleware 时不会累积新任务（旧实现每次 new 都 spawn 一个
+    /// 永不退出的检查点任务，20 天后并发数百个任务反复 truncate 写同一文件，
+    /// 导致缓存损坏与磁盘 IO 风暴）。
+    fn spawn_cache_checkpoint(&self) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            let cfg = app.cfg().await;
+            if !cfg.cache_persist() {
+                return;
+            }
+            let cache_file = cfg.cache_file();
+            let interval = Duration::from_secs(cfg.cache_checkpoint_time());
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {
+                        let Some(cache) = app.cache().await else { continue };
+                        let entries = cache.snapshot_entries().await;
+                        let cache_file = cache_file.clone();
+                        tokio::task::spawn_blocking(move || {
+                            match persist_entries_to(entries.iter(), &cache_file) {
+                                Ok(_) => log::info!("save DNS cache to file {:?} successfully.", cache_file),
+                                Err(err) => log::error!("failed to save DNS cache to file {}: {}", cache_file.display(), err),
+                            }
+                        });
+                    }
+                    _ = crate::signal::terminate() => {
+                        if let Some(cache) = app.cache().await {
+                            cache.persist_to(cache_file.as_path()).await;
+                        }
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     async fn update_listeners(&self) {

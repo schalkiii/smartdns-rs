@@ -8,6 +8,21 @@
 
 ## [Unreleased]
 
+### fix(cache): 消除检查点任务累积泄漏与缓存文件损坏
+
+长期运行时每小时 adblock 订阅刷新触发 `configuration reloaded`，每次重建
+`DnsCacheMiddleware` 都会 spawn 一个永不退出的缓存检查点任务；连续运行 20 天
+后累积约 280 个任务，每 600 秒并发序列化整个缓存并 truncate 写同一文件，
+造成磁盘 IO 风暴、查询积压与缓存文件损坏（实测重启前 13.5 小时保存 19066 次，
+平均每 2.5 秒一次、同一毫秒最多 13 次；`failed to read DNS cache file` 10 次）。
+
+- 检查点任务改由 `App::init()` 在进程生命周期内只启动一次，通过
+  `app.cache()` 动态取当前缓存，reload 不再累积任务；`DnsCacheMiddleware::new`
+  仅保留磁盘缓存加载。
+- 缓存落盘统一改为写临时文件 + `sync_all` + `rename` 原子替换，避免
+  `unexpected end of input` / `incorrect rdata length` 等半截读取错误。
+- `test_cache_persist` 补充原子写重复覆盖与临时文件清理断言。
+
 ### fix(api): 排行统计按域名和客户端 IP 归一化
 
 - `/api/adblock/stats`、`/api/stats/top-domains`、`/api/stats/clients` 统一

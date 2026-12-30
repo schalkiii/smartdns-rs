@@ -17,7 +17,6 @@ use std::time::Instant;
 use crate::config::ServerOpts;
 use crate::dns_conf::RuntimeConfig;
 use crate::libdns::proto::ProtoError;
-use crate::log;
 use crate::server::DnsHandle;
 use crate::{
     dns::*,
@@ -39,6 +38,31 @@ pub struct PrefetchTask {
     pub rule_group: Option<String>,
 }
 
+/// 原子写入缓存文件：先写同目录临时文件，再 rename 覆盖目标。
+/// 直接 truncate 目标文件时，若读取方恰好并发打开或写入中断，
+/// 会读到半截内容导致 "unexpected end of input" / "incorrect rdata length"。
+pub(crate) fn persist_entries_to<'a>(
+    entries: impl Iterator<Item = &'a DnsCacheEntry>,
+    path: &Path,
+) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let result = (|| {
+        let mut file = File::options()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)?;
+        DnsCacheEntry::serialize_many(entries, &mut file)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    std::fs::rename(&tmp, path)
+}
+
 pub struct DnsCacheMiddleware {
     cfg: Arc<RuntimeConfig>,
     cache: Arc<DnsCache>,
@@ -57,42 +81,15 @@ impl DnsCacheMiddleware {
             cfg.cache_mem_size(),
         ));
 
+        // 检查点持久化任务由 App::init() 在进程生命周期内只启动一次，
+        // 避免每次 reload 重建 middleware 时累积一个永不退出的检查点任务。
+        // 这里只负责把磁盘缓存加载进新建的缓存实例。
         if cfg.cache_persist() {
             let cache_file = cfg.cache_file();
             let cache_clone = cache.clone();
-            let cache_checkpoint_time = cfg.cache_checkpoint_time();
             tokio::spawn(async move {
                 if cache_file.exists() {
                     cache_clone.load_from(cache_file.as_path()).await;
-                }
-                let interval = Duration::from_secs(cache_checkpoint_time);
-                loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep(interval) => {
-                            let entries = cache_clone.snapshot_entries().await;
-                            let cache_file = cache_file.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let cache_to_file = || {
-                                    let mut file = File::options()
-                                        .create(true)
-                                        .truncate(true)
-                                        .write(true)
-                                        .open(&cache_file)?;
-                                    DnsCacheEntry::serialize_many(entries.iter(), &mut file)
-                                };
-
-                                match cache_to_file() {
-                                    Ok(_) => log::info!("save DNS cache to file {:?} successfully.", cache_file),
-                                    Err(err) => log::error!("failed to save DNS cache to file {}: {}", cache_file.display(), err),
-                                }
-                            });
-                        }
-                        _ = crate::signal::terminate() => {
-                            cache_clone.persist_to(cache_file.as_path()).await;
-                            log::debug!("save DNS cache to file {}", cache_file.display());
-                            break;
-                        }
-                    };
                 }
             });
         }
@@ -721,7 +718,7 @@ impl DnsCache {
     }
 
     /// 导出全部缓存条目快照（用于周期落盘）。
-    async fn snapshot_entries(&self) -> Vec<DnsCacheEntry> {
+    pub(crate) async fn snapshot_entries(&self) -> Vec<DnsCacheEntry> {
         let mut out = Vec::new();
         for shard in &self.shards {
             let guard = shard.lock();
@@ -732,25 +729,17 @@ impl DnsCache {
         out
     }
 
-    async fn persist_to<P: AsRef<Path>>(&self, path: P) {
+    pub(crate) async fn persist_to<P: AsRef<Path>>(&self, path: P) {
         let entries = self.snapshot_entries().await;
         let path = path.as_ref().to_path_buf();
         // 落盘为阻塞 IO，放到 spawn_blocking 避免阻塞异步运行时。
         let path_in_closure = path.clone();
         if let Err(err) = tokio::task::spawn_blocking(move || {
-            let mut file = File::options()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&path_in_closure)?;
-            DnsCacheEntry::serialize_many(entries.iter(), &mut file)
+            persist_entries_to(entries.iter(), &path_in_closure)
         })
         .await
-        .unwrap_or_else(|e| {
-            Err(ProtoError::from(std::io::Error::other(format!(
-                "join error: {e}"
-            ))))
-        }) {
+        .unwrap_or_else(|e| Err(std::io::Error::other(format!("join error: {e}"))))
+        {
             error!("failed to save DNS cache file {}: {}", path.display(), err);
         } else {
             info!("save DNS cache to file {:?} successfully.", path);
@@ -1203,7 +1192,7 @@ fn entry_size(query: &Query, entry: &DnsCacheEntry) -> usize {
 }
 
 #[derive(Clone)]
-struct DnsCacheEntry<T = DnsResponse> {
+pub(crate) struct DnsCacheEntry<T = DnsResponse> {
     /// 缓存数据用 Arc 共享：命中时只在分片锁内克隆指针，真正需要独占修改的
     /// 调用方再在锁外 `Arc::unwrap_or_clone`，避免单热键把深拷贝串行化。
     data: Arc<T>,
@@ -1403,13 +1392,8 @@ impl PersistCache for LruCache<Query, DnsCacheEntry> {
     fn persist<P: AsRef<Path>>(&self, path: P) {
         let path = path.as_ref();
         let cache_to_file = || {
-            let mut file = File::options()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(path)?;
             let entries = self.iter().map(|(_, entry)| entry);
-            DnsCacheEntry::serialize_many(entries, &mut file)
+            persist_entries_to(entries, path)
         };
 
         match cache_to_file() {
@@ -1638,6 +1622,15 @@ mod tests {
 
         assert_eq!(lookup.query(), lookup1.data.query());
         assert_eq!(lookup.records(), lookup1.data.records());
+
+        // 原子写：重复覆盖目标文件成功，且不留临时文件
+        let path = Path::new("./logs/smartdns-test.cache");
+        cache.persist_to(path).await;
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        assert!(!tmp.exists(), "atomic persist should clean up temp file");
+        cache.clear().await;
+        cache.load_from(path).await;
+        assert_eq!(cache.entry_count().await, 2);
     }
 
     #[tokio::test]
