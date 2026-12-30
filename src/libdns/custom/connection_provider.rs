@@ -281,6 +281,28 @@ async fn new_connection(
                 }
             }
 
+            if runtime_proviver.proxy.is_none() {
+                // 直连单播 UDP 走持久 socket 多路复用，避免每次查询新建 socket 的内核开销；
+                // 代理 UDP 仍走下方原 UdpClientStream 路径。
+                type MuxStream = crate::libdns::custom::udp_mux::UdpMuxStream;
+                let mux_timeout = options.timeout;
+                let connect_future: Pin<
+                    Box<dyn Future<Output = Result<MuxStream, ProtoError>> + Send>,
+                > = Box::pin(async move {
+                    MuxStream::new(server_addr, bind_addr, mux_timeout)
+                        .await
+                        .map_err(ProtoError::from)
+                });
+                let exchange = DnsExchange::connect::<
+                    Pin<Box<dyn Future<Output = Result<MuxStream, ProtoError>> + Send>>,
+                    MuxStream,
+                    Time,
+                >(connect_future);
+                let (conn, bg) = exchange.await?;
+                spawner.spawn_bg(bg);
+                return Ok(conn);
+            }
+
             use crate::libdns::proto::udp::UdpClientConnect;
             use crate::libdns::proto::udp::UdpClientStream;
             type Connecting = DnsExchangeConnect<
