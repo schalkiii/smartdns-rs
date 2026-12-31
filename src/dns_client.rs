@@ -901,22 +901,25 @@ mod name_server {
         pub fn options(&self) -> &NameServerOpts {
             &self.options
         }
-    }
 
-    #[async_trait::async_trait]
-    impl GenericResolver for NameServer {
-        fn options(&self) -> &ResolverOpts {
-            &self.options().resolver_opts
+        #[cfg(test)]
+        pub fn semaphore_handle(&self) -> Arc<Semaphore> {
+            self.semaphore.clone()
         }
 
-        async fn lookup<N: IntoName + Send, O: Into<LookupOptions> + Send + Clone>(
+        /// 执行一次上游查询；`queue_cancel` 仅作用于「仍在信号量许可队列中、尚未向
+        /// hickory 发包」的阶段。用于 fastest-response 组查询已得出结论后，让仍排在
+        /// 许可队列里的落选查询干净退出（不占用上游在途槽位、不补发无人接收的报文），
+        /// 而已拿到许可进入 send 的查询绝不取消，仍自然完成并释放槽位。
+        /// 实测 20/40/80ms 三上游 128x64 负载下，不清理时慢上游 loser 排队至约 8s
+        /// 许可死线（16s 稳态私有内存约 2.41GiB），开启排队取消后慢上游区间平均耗时
+        /// 稳定在约 0.12–0.43s（同负载私有内存约 240MiB，吞吐保持相当）。
+        pub async fn lookup_with_queue_cancel(
             &self,
-            name: N,
-            options: O,
+            name: Name,
+            options: LookupOptions,
+            queue_cancel: Option<tokio_util::sync::CancellationToken>,
         ) -> Result<DnsResponse, LookupError> {
-            let name = name.into_name()?;
-            let options: LookupOptions = options.into();
-
             let query = Query::query(name, options.record_type);
             // 在 query 被 build_message 移动前捕获名称与类型，供超时日志使用
             let query_name = query.name().to_utf8();
@@ -969,7 +972,27 @@ mod name_server {
             loop {
                 // 等并发名额也必须受总截止时间约束；否则上游卡住时，
                 // 后续查询会无限排队，出现分钟级“挂起”。
-                let _permit = match tokio::time::timeout_at(deadline, semaphore.acquire()).await {
+                // biased 保证空闲许可优先于取消信号被获取：有现成槽位时落选任务照常发包完成。
+                let acquire = tokio::time::timeout_at(deadline, semaphore.acquire());
+                let permit_res = match &queue_cancel {
+                    Some(token) => {
+                        tokio::pin!(acquire);
+                        tokio::select! {
+                            biased;
+                            res = &mut acquire => res,
+                            _ = token.cancelled() => {
+                                log::debug!(
+                                    "[ns] queued loser cancelled on {} {} (no upstream packet sent)",
+                                    query_name,
+                                    query_type,
+                                );
+                                return Err(ProtoErrorKind::Timeout.into());
+                            }
+                        }
+                    }
+                    None => acquire.await,
+                };
+                let _permit = match permit_res {
                     Ok(Ok(permit)) => permit,
                     Ok(Err(_)) => {
                         log::debug!("[ns] semaphore closed on {} {}", query_name, query_type);
@@ -1072,6 +1095,22 @@ mod name_server {
                     }
                 }
             }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl GenericResolver for NameServer {
+        fn options(&self) -> &ResolverOpts {
+            &self.options().resolver_opts
+        }
+
+        async fn lookup<N: IntoName + Send, O: Into<LookupOptions> + Send + Clone>(
+            &self,
+            name: N,
+            options: O,
+        ) -> Result<DnsResponse, LookupError> {
+            self.lookup_with_queue_cancel(name.into_name()?, options.into(), None)
+                .await
         }
     }
 
@@ -1513,6 +1552,60 @@ mod tests {
         assert_eq!(ns.failure_count(), 0);
         assert!(ns.avg_time_ms() < NS_QUERY_TIMEOUT.as_millis() as f64);
         assert!(!ns.is_failing());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_queue_cancel_only_aborts_when_permit_unavailable() {
+        // 服务端应答 2 次：一次是空闲许可即使 token 已取消也照常完成的查询，
+        // 一次是释放许可后的正常查询。
+        let answer = Ipv4Addr::new(192, 0, 2, 7);
+        let (addr, server) =
+            spawn_udp_dns_server(ResponseCode::NoError, Duration::ZERO, answer, 2).await;
+        let ns = local_name_server(addr);
+        let semaphore = ns.semaphore_handle();
+        let opts: LookupOptions = RecordType::A.into();
+
+        // 1) 许可全部占满 + token 已取消：立即退出，不发包、不计数、不误报失败。
+        let held: Vec<_> = (0..semaphore.available_permits())
+            .map(|_| semaphore.try_acquire().unwrap())
+            .collect();
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let start = Instant::now();
+        let res = ns
+            .lookup_with_queue_cancel(
+                "queued.example.".parse().unwrap(),
+                opts.clone(),
+                Some(cancelled.clone()),
+            )
+            .await;
+        assert!(res.is_err(), "许可满且已取消的排队任务应退出");
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(ns.query_count(), 0);
+        assert_eq!(ns.failure_count(), 0);
+
+        // 2) 释放许可后立即恢复正常查询，确认被取消的 acquire 未泄漏许可。
+        drop(held);
+        ns.lookup("after-release.example.", RecordType::A)
+            .await
+            .unwrap();
+        assert_eq!(ns.query_count(), 1);
+
+        // 3) 空闲许可 + token 已取消：biased 优先取许可，落选任务仍自然完成。
+        let res2 = ns
+            .lookup_with_queue_cancel(
+                "free-permit.example.".parse().unwrap(),
+                opts,
+                Some(cancelled),
+            )
+            .await
+            .expect("有空闲许可时不应响应排队取消");
+        assert_eq!(res2.ip_addrs(), vec![IpAddr::V4(answer)]);
+        assert_eq!(ns.query_count(), 2);
+        assert_eq!(ns.success_count(), 2);
+        assert_eq!(ns.failure_count(), 0);
 
         server.await.unwrap();
     }

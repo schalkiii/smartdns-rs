@@ -324,7 +324,7 @@ async fn lookup_ip_first_ping(
         .map(|ns| {
             async {
                 Event::Query(Box::new(
-                    per_nameserver_lookup_ip(ns, name.clone(), options).await,
+                    per_nameserver_lookup_ip(ns, name.clone(), options, None).await,
                 ))
             }
             .boxed()
@@ -399,7 +399,7 @@ async fn lookup_ip_fastest_ip(
         .map(|ns| {
             async {
                 Event::Query(Box::new(
-                    per_nameserver_lookup_ip(ns, name.clone(), options).await,
+                    per_nameserver_lookup_ip(ns, name.clone(), options, None).await,
                 ))
             }
             .boxed()
@@ -505,6 +505,8 @@ fn is_negative_answer_error(err: &LookupError) -> bool {
 /// 每个上游查询放到独立任务里执行，通过 mpsc 回传结果：首个有效应答返回后，
 /// 落选任务不会被 drop/cancel，而是自然完成并释放 DnsMultiplexer 槽位与统计终态
 /// （直接 FuturesUnordered 提前 return 会 drop 在途 `ns.send`，制造取消中的请求）。
+/// 唯一例外：组查询结束（返回或超时）后仍卡在每上游许可队列里、尚未发包的任务
+/// 通过 queue_cancel 干净退出，不再补发客户端早已拿到答案的报文。
 async fn lookup_ip_fastest_response(
     server: &NameServerGroup,
     name: &Name,
@@ -512,6 +514,15 @@ async fn lookup_ip_fastest_response(
 ) -> IpStrategyResult {
     lookup_ip_fastest_response_with_timeout(server, name, options, FASTEST_RESPONSE_GROUP_TIMEOUT)
         .await
+}
+
+/// 确保组查询无论提前返回、超时回退还是 panic，都通知仍在许可排队的落选任务退出。
+struct QueuedLoserCancelGuard(tokio_util::sync::CancellationToken);
+
+impl Drop for QueuedLoserCancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 async fn lookup_ip_fastest_response_with_timeout(
@@ -525,14 +536,18 @@ async fn lookup_ip_fastest_response_with_timeout(
         return IpStrategyResult::Error(ProtoErrorKind::NoConnections.into());
     }
 
+    let queue_cancel = tokio_util::sync::CancellationToken::new();
+    let _cancel_guard = QueuedLoserCancelGuard(queue_cancel.clone());
     let (tx, mut rx) = tokio::sync::mpsc::channel(total);
     for ns in server.iter() {
         let ns = Arc::clone(ns);
         let name = name.clone();
         let options = options.clone();
         let tx = tx.clone();
+        let queue_cancel = queue_cancel.clone();
         tokio::spawn(async move {
-            let res = per_nameserver_lookup_ip(ns.as_ref(), name, &options).await;
+            let res =
+                per_nameserver_lookup_ip(ns.as_ref(), name, &options, Some(queue_cancel)).await;
             let _ = tx.send(res).await;
         });
     }
@@ -711,10 +726,13 @@ async fn per_nameserver_lookup_ip(
     server: &NameServer,
     name: Name,
     options: &LookupIpOptions,
+    queue_cancel: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<DnsResponse, LookupError> {
     assert!(options.lookup_options.record_type.is_ip_addr());
 
-    let res = server.lookup(name.clone(), options).await;
+    let res = server
+        .lookup_with_queue_cancel(name.clone(), options.into(), queue_cancel)
+        .await;
 
     let ns_opts = server.options();
     let whitelist_on = ns_opts.whitelist_ip;
