@@ -3683,7 +3683,7 @@ W3/W4 的 P95/P99/P50 反而变差，LAN 也无一致收益。640 许可让更�
   640 多出的槽位被慢上游 loser 消耗，反而抬升 `nsq/ok` 与上游包浪费。
 - **下一轮方向**：在 512 基线上直接诊断前台并发上限假设：检查 `src/app.rs`
   `foreground_concurrency = Semaphore::new(4096)` 在 128x32（4,096 在途）与
-  128x64（8,192 在途）下的 `/api/stats`  aktywn/队列表现，或做单变量
+  128x64（8,192 在途）下的 `/api/stats`  活跃查询与队列表现，或做单变量
   `foreground_concurrency` 4096 → 8192/16384 的正式 ABBA×3，观察客户端真实
   `ok/wall_s` 能否随之提升、是否仍需保持 `should_refuse_query` /
   `active_queries` 记账与全部 e2e（`refused_when_active_queries_exceed_limit`）
