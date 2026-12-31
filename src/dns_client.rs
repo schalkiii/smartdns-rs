@@ -67,12 +67,13 @@ const PER_NAMESERVER_UDP_CONCURRENCY: usize = 24;
 /// 该许可在整个上游 RTT 内持有。持久 socket 下 `send_message` 同步非阻塞即发即返、不等待
 /// 响应，`DnsExchange` 的 mpsc(32) 仅作调用方到后台任务之间微秒级的瞬时缓冲，不再是按在途
 /// 数占用的槽位；原 24 许可反而把单上游在途 RTT 并发卡死（约 24 / 2.65ms ≈ 9k QPS）。
-/// 放宽到 192 释放上游在途并行度：前台并发许可改为按单条查询持有后，20/40/80ms
-/// 上游延迟下 96 许可会成为吞吐天花板（每上游约 96/RTT 槽位上限），ABBA 实测放宽到
-/// 192 后 WAN QPS 提升约 72%–93% 且 P50 近乎减半；全程 `ns_fail`（Busy 重连）为 0，
-/// 说明 mpsc(32) 未发生积压溢出。代价是 LAN 多上游竞速的败者查询完成率提高，`nsq/ok`
-/// 由约 2.25 升至约 2.85（上限为上游个数 3.0）。
-const PER_NAMESERVER_UDP_MUX_CONCURRENCY: usize = 192;
+/// 放宽到 256 释放上游在途并行度：前台并发许可改为按单条查询持有后，20/40/80ms
+/// 上游延迟下单上游吞吐受限于 `许可数 / (RTT + 处理开销)`。在前台阻塞修复后逐级
+/// 实测：96→192 使 WAN QPS 提升约 72%–93%，192→256 再提升约 30%（最高约 14k QPS），
+/// P50 同步下降，全程 `ns_fail`（Busy 重连）与客户端超时为 0，说明 mpsc(32) 未发生
+/// 积压溢出。代价是低延迟多上游竞速的败者查询完成率提高：3 个 LAN 上游场景 `nsq/ok`
+/// 已达上游个数硬上限 3.0（256 相对 192 仅从约 2.8 升至 3.0）。
+const PER_NAMESERVER_UDP_MUX_CONCURRENCY: usize = 256;
 
 fn per_nameserver_concurrency(url: &crate::dns_url::DnsUrl, has_proxy: bool) -> usize {
     let is_unicast_udp = matches!(url.proto(), crate::dns_url::ProtocolConfig::Udp)
