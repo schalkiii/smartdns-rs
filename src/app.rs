@@ -748,7 +748,12 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
             // 后台预取按“单条查询”限流，而不是按批放行；每批 256 条若整批并发，
             // 瞬时最多 4×256 条查询会压向同一上游，触发 hickory 的 32 槽上限。
             let background_concurrency = Arc::new(Semaphore::new(12));
-            let foreground_concurrency = Arc::new(Semaphore::new(64));
+            // 前台许可维度是“单条在途查询”而非“微批”：recv_many 常只取到 2–4 条，
+            // 若每个微批占 1 个 permit 并持有到整批最慢查询完成，64 个 permit 会把全局
+            // 前台在途查询压到百级（实测 WAN 仅约 157 条在途）。4096 低于旧实现的理论
+            // 批内并发上限（64×256）与默认 max-query-limit，上游并发仍由各 nameserver
+            // 自身的信号量限制。
+            let foreground_concurrency = Arc::new(Semaphore::new(4096));
             let mut bg_batch = FuturesUnordered::new();
             let mut requests = Vec::with_capacity(BATCH_SIZE);
 
@@ -815,7 +820,12 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
                             let _ = sender.send(result);
                         });
                     } else {
+                        let permits = foreground_concurrency.clone();
                         batch.push(async move {
+                            let _permit = permits
+                                .acquire_owned()
+                                .await
+                                .expect("foreground semaphore closed");
                             let start = Instant::now();
                             let (result, from_cache) = process(handler, message, server_opts).await;
                             let elapsed_ns = start.elapsed().as_nanos() as u64;
@@ -848,19 +858,12 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
                 }
 
                 if !batch.is_empty() {
-                    // permit 获取放在 spawned task 内：并发满时排队等待，而非丢弃整批请求。
-                    // 旧实现用 try_acquire_owned，Semaphore(64) 满时局部 batch 被 drop，
-                    // 其中 sender 随之释放导致客户端无应答，且这批请求已计入 active_queries
-                    // 却不会被 reap_tasks 归还，最终触顶 max-query-limit 使服务不可用。
-                    let permits = foreground_concurrency.clone();
+                    // 每条前台请求已在 future 内单独 acquire_owned 排队（满时等待而非丢弃，
+                    // 也不会像早期 try_acquire 失败那样泄漏 active_queries）；外层任务只负责
+                    // 把整批跑完并按完成条数归还 active_queries，不再额外持有批级 permit。
                     inner_join_set.spawn(async move {
-                        let permit = permits
-                            .acquire_owned()
-                            .await
-                            .expect("foreground semaphore closed");
                         let count = batch.len();
                         while (batch.next().await).is_some() {}
-                        drop(permit);
                         count
                     });
                 }
