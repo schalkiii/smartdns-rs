@@ -67,14 +67,15 @@ const PER_NAMESERVER_UDP_CONCURRENCY: usize = 24;
 /// 该许可在整个上游 RTT 内持有。持久 socket 下 `send_message` 同步非阻塞即发即返、不等待
 /// 响应，`DnsExchange` 的 mpsc(32) 仅作调用方到后台任务之间微秒级的瞬时缓冲，不再是按在途
 /// 数占用的槽位；原 24 许可反而把单上游在途 RTT 并发卡死（约 24 / 2.65ms ≈ 9k QPS）。
-/// 放宽到 384 释放上游在途并行度：前台并发许可改为按单条查询持有后，20/40/80ms
-/// 上游延迟下单上游吞吐受限于 `许可数 / (RTT + 处理开销)`。逐级实测：96→192 与
-/// 192→256 在前台逐查询许可基线上持续提升 WAN 吞吐；256→384 在第 24 轮「落选任务
-/// 许可排队取消」基线上正式 ABBA×3 验证，WAN 客户端吞吐（ok/实际墙钟）再提升约
-/// 44.9%–48.5%，P50 下降约 33%，全程 `ns_fail`（Busy 重连）与客户端超时为 0，
-/// 且 16s 稳态私有内存维持在约 237MiB（与 256 许可的约 245MiB 重叠）。代价是低
-/// 延迟多上游竞速的败者完成率提高：3 个 LAN 上游场景 `nsq/ok` 触及硬上限 3.0。
-const PER_NAMESERVER_UDP_MUX_CONCURRENCY: usize = 384;
+/// 放宽到 512 释放上游在途并行度：前台并发许可改为按单条查询持有后，20/40/80ms
+/// 上游延迟下单上游吞吐受限于 `许可数 / (RTT + 处理开销)`。逐级实测：96→192、
+/// 192→256、256→384（排队取消基线上 WAN 真实墙钟吞吐 +44.9%–48.5%）持续提升；
+/// 384→512 再次经正式 ABBA×3 验证，WAN 报告 QPS 中位 +29.8%–36.0%、真实墙钟
+/// 吞吐 +30.7%–31.7%（范围不重叠），P50 降约 25%，CPU/查询范围重叠，全程
+/// `ns_fail`（Busy 重连）与客户端超时为 0；16s 稳态私有内存约 75–250MiB 无增长。
+/// 代价是低延迟多上游竞速的败者完成率提高：3 个 LAN 上游场景 `nsq/ok` 已达硬
+/// 上限 3.0（范围重叠，无法再涨）。
+const PER_NAMESERVER_UDP_MUX_CONCURRENCY: usize = 512;
 
 fn per_nameserver_concurrency(url: &crate::dns_url::DnsUrl, has_proxy: bool) -> usize {
     let is_unicast_udp = matches!(url.proto(), crate::dns_url::ProtocolConfig::Udp)
